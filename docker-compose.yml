@@ -1,4 +1,4 @@
-# docker compose up -d --build     → http://localhost:3000   (the admin is at /admin)
+# docker compose up -d --build     → http://localhost:3000
 # docker compose --profile https up -d --build   → HTTPS for SITE_DOMAIN through Caddy
 # Runs no database container: DATABASE_URL in .env points at the PostgreSQL already running on the
 # host (or wherever the containers can reach it).
@@ -18,7 +18,6 @@ x-backend: &backend
     # postgres://aihot:secret@host.docker.internal:5432/aihot
     DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env, e.g. postgres://aihot:secret@host.docker.internal:5432/aihot}
     AIHOT_DATA_DIR: /data
-    API_BASE_URL: http://api:3001
     # No proxy in front limits pushes to /api/ingest/items: the api does (per client and minute; 0 turns it off).
     INGEST_RATE_LIMIT: ${INGEST_RATE_LIMIT:-10}
   # Reaches the PostgreSQL on the Docker host. Docker Desktop resolves host.docker.internal by
@@ -41,7 +40,11 @@ services:
     environment:
       <<: *backend-env
       API_HOST: 0.0.0.0
-      API_PORT: "3001"
+      API_PORT: "3000"
+      SITE_URL: ${SITE_URL:-http://localhost:3000}
+      AIHOT_RELEASE: ${AIHOT_RELEASE:-}
+    ports:
+      - "${PORT:-3000}:3000"
     depends_on:
       setup:
         condition: service_completed_successfully
@@ -56,24 +59,6 @@ services:
       setup:
         condition: service_completed_successfully
 
-  web:
-    <<: *app
-    command: ["node", "apps/web/server.ts"]
-    # SSR reads the API over HTTP; backend credentials and stored files stay in api/worker.
-    environment:
-      NODE_ENV: production
-      API_BASE_URL: http://api:3001
-      SITE_URL: ${SITE_URL:-http://localhost:3000}
-      TRUST_PROXY: ${TRUST_PROXY:-false}
-      AIHOT_RELEASE: ${AIHOT_RELEASE:-}
-      WEB_HOST: 0.0.0.0
-      WEB_PORT: "3000"
-    ports:
-      - "${PORT:-3000}:3000"
-    depends_on:
-      api:
-        condition: service_started
-
   caddy:
     image: caddy:2-alpine
     profiles: ["https"]
@@ -87,7 +72,7 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy:/data
     depends_on:
-      - web
+      - api
 
 volumes:
   data: {}

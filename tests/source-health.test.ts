@@ -1,21 +1,26 @@
 // Failure cases: fresh hot signals hide an editorial collection outage; intermittent failures vanish
 // after one success; zero-output counts stop at the display limit; publisher attribution makes a
-// working discovery source look idle; missing dates/repeated edits in signals are called bad articles.
+// working discovery source look idle; missing dates/repeated edits in signals are called bad articles;
+// a quiet weekend hour with every fetch succeeding is called a collection stall.
 // And the quiet judgment reads each source's own rhythm: a monthly blog is not late after a week, a
 // daily one is, and a source with too little history stays visible rather than being called healthy.
 // The daily follow-ups list one source and one problem per line, so each closes on its own; a quiet
-// source is nothing anyone can fix (slow, or too new to judge) and is left to the weekly report.
+// source is nothing anyone can fix (slow, or too new to judge) and is left to the Monday patrol.
 // Detail pages fail the way runs do: a timeout in a few hundred reads is nobody's to fix, a page that
 // keeps failing is, so the follow-up waits for repeated failures that are a real share of the reads.
 import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { fillScheduledPublications, upsertMaterial } from "@aihot/backend/content/materials";
+import { fillScheduledPublications, SCHEDULED_AHEAD_MS, upsertMaterial } from "@aihot/backend/content/materials";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { collectFindings, dismissedFollowUps, dismissFollowUp, restoreFollowUp, sendDigest } from "@aihot/backend/operations/alerts";
-import { sourceHealthWeekly } from "@aihot/backend/operations/reports";
-import { sourceHealth, rhythmText, RHYTHM_WINDOW_DAYS } from "@aihot/backend/sources/health";
+import { sendWeekly, weekChange } from "@aihot/backend/operations/reports";
+import { sourceHealth, RHYTHM_WINDOW_DAYS } from "@aihot/backend/sources/health";
+import { defineServerModule, installModules } from "@aihot/backend/modules";
+import { ALERTS } from "@aihot/site";
+
+installModules([defineServerModule({ name: "watcher", sourceUses: { watch: { label: "盯梢" } } })]);
 
 const T = tag();
 const now = Date.now();
@@ -69,13 +74,13 @@ async function firstImport(sourceId: string, publishedDaysAgo: number[], discove
 const quietGroup = async (mode = "editorial") => (await sourceHealth(now)).find(g => g.mode === mode)!;
 /** The daily follow-ups that name this source. */
 const followUps = async (sourceId: string) => (await collectFindings(now)).filter(f => f.level === "later" && f.key.endsWith(`.${sourceId}`));
-/** The weekly report's lines, as sent. */
-async function weekly() {
-  const lines: string[] = [];
+/** The Monday message's lines, as sent; null when none was. */
+async function weekly(at = now) {
+  let lines: string[] | null = null;
   const log = console.log;
-  console.log = (value: unknown) => { if (String(value).includes("信源周报")) lines.push(...JSON.parse(String(value)).lines); };
-  try { await sourceHealthWeekly(now); } finally { console.log = log; }
-  return lines.join("\n");
+  console.log = (value: unknown) => { if (String(value).includes("这周的变化")) lines = JSON.parse(String(value)).lines; };
+  try { await sendWeekly(at); } finally { console.log = log; }
+  return (lines as string[] | null)?.join("\n") ?? null;
 }
 
 test("hot-signal activity does not hide editorial collection stopping", async () => {
@@ -89,6 +94,42 @@ test("hot-signal activity does not hide editorial collection stopping", async ()
   assert.equal((await collectFindings(now)).find(f => f.key === "content.collect"), undefined);
 });
 
+// 10-19..11-01: 21 "反复抓取失败" follow-ups were timeouts, dropped TLS and the origin's 404/406/502,
+// healing by the next run, all closed as accepted; the ones worth fixing were our parsing coming back empty.
+async function runs(sourceId: string, ok: number, failed: number, error: string) {
+  await sql`INSERT INTO fetch_runs(source_id,started_at,finished_at,status,error)
+    SELECT ${sourceId}, ${new Date(now)}::timestamptz - i * interval '1 hour', ${new Date(now)}::timestamptz - i * interval '1 hour',
+      CASE WHEN i <= ${failed} THEN 'failed' ELSE 'ok' END, CASE WHEN i <= ${failed} THEN ${error} END
+    FROM generate_series(1,${ok + failed}) i`;
+}
+test("intermittent network and origin errors do not make a source unstable; parsing that comes back empty does", async () => {
+  const unstable = async (id: string) => (await collectFindings(now)).some(f => f.key === `sources.unstable.${id}`);
+  for (const [name, error] of [["timeout", "The operation was aborted due to timeout"], ["tls", "Client network socket disconnected before secure TLS connection was established"],
+    ["fetch", "TypeError: fetch failed"], ["origin", "HTTP 404"], ["dns", "DNS lookup failed for example.test"], ["jina", "jina HTTP 503: upstream connect error"]] as const) {
+    const id = await source(`flaky-${name}`, "editorial", new Date(now));
+    await runs(id, 80, 20, error);
+    assert.equal(await unstable(id), false, error);
+  }
+  const parse = await source("flaky-parse", "editorial", new Date(now));
+  await runs(parse, 44, 6, "no items matched (html)");
+  assert.equal(await unstable(parse), true);
+});
+
+// 11-01 (Sunday) 12:18–13:51: 775 editorial fetches ok, nothing new; told to the owner as a third stall that day.
+test("a quiet spell while editorial fetches keep succeeding is not a stall", async () => {
+  const quiet = await source("quiet-sunday", "editorial", new Date(now));
+  const collect = async (at: number) => (await collectFindings(at)).find(f => f.key === "content.collect");
+  await material(quiet, "quiet");
+  const ok = (at: number) => sql`INSERT INTO fetch_runs(source_id,started_at,finished_at,status,found_count,new_count)
+    VALUES(${quiet},${new Date(at)},${new Date(at)},'ok',20,0)`;
+  const { quietMinutes, quietWhileFetchingMinutes } = ALERTS;
+  await ok(now + (quietMinutes + 30) * 60_000);
+  assert.equal(await collect(now + (quietMinutes + 35) * 60_000), undefined, "fetches ok, past the quiet limit without a new article");
+  assert.equal((await collect(now + (2 * quietMinutes + 32) * 60_000))?.level, "now", "no editorial fetch has succeeded within the quiet limit");
+  await ok(now + (quietWhileFetchingMinutes + 59) * 60_000);
+  assert.equal((await collect(now + (quietWhileFetchingMinutes + 60) * 60_000))?.level, "now", "fetches ok, but past the longer limit without anything new");
+});
+
 test("daily follow-ups retain chronic failures after a successful run, separately by use", async () => {
   const editorial = await source("chronic");
   const signal = await source("signal-intermittent", "hot_signal");
@@ -99,7 +140,7 @@ test("daily follow-ups retain chronic failures after a successful run, separatel
     await sql`INSERT INTO fetch_runs(source_id,started_at,finished_at,status,found_count,new_count,error)
       SELECT ${id}, ${new Date(now)}::timestamptz - i * interval '1 hour', ${new Date(now)}::timestamptz - i * interval '1 hour',
         CASE WHEN i BETWEEN 1 AND 5 THEN 'failed' ELSE 'ok' END, 1, 0,
-        CASE WHEN i BETWEEN 1 AND 5 THEN 'HTTP 503' ELSE NULL END FROM generate_series(0,19) i`;
+        CASE WHEN i BETWEEN 1 AND 5 THEN 'no items matched (html)' ELSE NULL END FROM generate_series(0,19) i`;
   }
   for (const [name, id] of [["编辑内容", editorial], ["热度信号", signal]]) {
     const [f, ...more] = await followUps(id!);
@@ -123,58 +164,86 @@ test("each failing source is a follow-up of its own, closed when that source rec
   assert.deepEqual((await followUps(second)).map(f => f.key), [`sources.failing.${second}`]);
 });
 
-test("weekly totals count every silent source and include successful attributed discoveries", async () => {
+test("the Monday message is what changed: quiet and problem sources stay out, and a week without changes sends nothing", async () => {
   for (let i = 0; i < 18; i++) await source(`silent-${i}`);
   const publisher = await source("publisher", "editorial", new Date(now));
   const collector = await source("collector");
   const { articleId } = await material(publisher, "shared");
   await sql`INSERT INTO article_discoveries(article_id,source_id,via,discovered_at) VALUES(${articleId},${collector},'fetch',${new Date(now)})`;
-  const lines: string[] = [];
-  const log = console.log;
-  console.log = (value: unknown) => { lines.push(String(value)); };
-  try {
-    const result = await sourceHealthWeekly(now);
-    assert.equal(result.silent, 20, "18 silent plus two chronic sources, not the display limit or the collector");
-  } finally { console.log = log; }
-  const text = lines.join("\n");
-  assert.match(text, /编辑内容/);
-  assert.match(text, /热度信号/);
-  assert.doesNotMatch(text, new RegExp(`· ${collector}`));
+  const group = await quietGroup();
+  const quiet = [...group.overdue, ...group.unknown].map(s => s.id);
+  assert.ok(quiet.includes(`${T}-silent-17`), "every quiet source is still there for the patrol");
+  assert.ok(!quiet.includes(collector), "a collector with attributed discoveries is not quiet");
+  const text = await weekly();
+  assert.match(text!, /^收录文章 \d+ 篇，上周 0 篇$/m);
+  assert.doesNotMatch(text!, /silent-|抓取失败|没有新内容|转给 AI/);
+  assert.equal(await weekly(now + 60 * 86400_000), null, "nothing collected, nothing done");
+  assert.deepEqual(weekChange("收录文章", "篇", 1100, 1000), [], "an ordinary week's wobble is not a change");
+  assert.deepEqual(weekChange("收录文章", "篇", 7800, 10_000), ["收录文章 7,800 篇，上周 10,000 篇（-22%）"]);
 });
 
-test("quality follow-ups count undated editorial articles and edits without judging signal bodies", async () => {
+// Undated articles and repeated revisions are different problems: one closed as accepted (dates missing by
+// rule) must not hide the other arriving later (10-19 review of the ongoing closure).
+test("undated editorial articles and repeated edits are follow-ups of their own, signal bodies are not judged", async () => {
   const editorial = await source("quality", "editorial", new Date(now));
   const signal = await source("quality-signal", "hot_signal", new Date(now));
   const article = await material(editorial, "undated-editorial", null);
   await material(signal, "undated-signal", null);
+  await dismissFollowUp(`sources.undated.${editorial}`, "原文页本身没有发布时间", "test", now, "ongoing");
   await sql`INSERT INTO article_revisions(article_id,revision,title,created_at)
     SELECT ${article.articleId},i,'changed',${new Date(now)} FROM generate_series(2,6) i`;
-  const [quality] = await followUps(editorial);
-  assert.equal(quality?.key, `sources.quality.${editorial}`);
-  assert.match(quality!.detail!, /缺发布时间 1/);
-  assert.match(quality!.detail!, /反复修订 1/);
+  const found = await followUps(editorial);
+  assert.deepEqual(found.map(f => f.key).sort(), [`sources.revisions.${editorial}`, `sources.undated.${editorial}`]);
+  assert.match(found.find(f => f.key.startsWith("sources.undated"))!.detail!, /缺发布时间 1/);
+  assert.match(found.find(f => f.key.startsWith("sources.revisions"))!.detail!, /反复修订 1/);
+  const closed = await dismissedFollowUps(found, now);
+  assert.ok(closed[`sources.undated.${editorial}`]);
+  assert.equal(closed[`sources.revisions.${editorial}`], undefined, "repeated edits are not hidden by the closure of missing dates");
   assert.deepEqual(await followUps(signal), []);
+});
+
+test("a scheduled post is only an undated follow-up if its stated publication time has passed", async () => {
+  const id = await source("scheduled-undated", "editorial", new Date(now));
+  const scheduledDiscovery = now - 1000;
+  const scheduledTime = scheduledDiscovery + SCHEDULED_AHEAD_MS;
+  const save = (suffix: string, discoveredAt: number, publishedAt: Date | null) => upsertMaterial({
+    sourceId: id, title: suffix, url: `https://example.test/${id}/${suffix}`, via: "fetch",
+    discoveredAt: new Date(discoveredAt), publishedAt, bodyStatus: "none",
+  });
+  await save("scheduled", scheduledDiscovery, new Date(scheduledTime));
+  assert.deepEqual(await followUps(id), []);
+
+  await save("missing", now - 3000, null);
+  await save("too-far-ahead", now - 2000, new Date(now - 2000 + SCHEDULED_AHEAD_MS + 1000));
+  const [finding] = await followUps(id);
+  assert.equal(finding?.key, `sources.undated.${id}`);
+  assert.match(finding!.detail!, /缺发布时间 2/);
+  assert.equal(finding!.observedAt?.getTime(), now - 2000);
+
+  const due = (await collectFindings(scheduledTime)).find(f => f.key === `sources.undated.${id}`);
+  assert.match(due!.detail!, /缺发布时间 3/);
+  assert.equal(due!.observedAt?.getTime(), scheduledDiscovery);
 });
 
 test("detail pages that keep failing are a follow-up, an occasional timeout among hundreds of reads is not", async () => {
   // Shapes from production, 2026-10: one timeout in 545 reads; 26 in 1,309 while a page was not online yet;
   // 6 of 34 pages refused every time.
-  const once = await source("detail-once", "hot_signal", new Date(now));
+  const once = await source("detail-once", "editorial", new Date(now));
   const rare = await source("detail-rare", "editorial", new Date(now));
   const refused = await source("detail-refused", "editorial", new Date(now));
+  const signal = await source("detail-signal", "hot_signal", new Date(now));
+  await detailRun(signal, 34, 6);
   await detailRun(once, 545, 1);
   await detailRun(rare, 1309, 26);
   await detailRun(refused, 28, 0);
   await detailRun(refused, 6, 6);
   assert.deepEqual(await followUps(once), [], "one failure is not a follow-up");
   assert.deepEqual(await followUps(rare), [], "many failures that are a small share of the reads are not either");
+  assert.deepEqual(await followUps(signal), []);
   const [f, ...more] = await followUps(refused);
   assert.equal(more.length, 0);
   assert.equal(f?.key, `sources.details.${refused}`);
   assert.match(f!.detail!, /近 7 天失败 6\/34 页/);
-  const report = await weekly();
-  assert.doesNotMatch(report, new RegExp(`${once}|${rare}`), "nor a line in the weekly report");
-  assert.match(report, new RegExp(`详情补全失败：[^\\n]*${refused}）：近 7 天失败 6/34 页`));
 });
 
 test("a low-frequency source quiet for a week is not late, while a daily one is", async () => {
@@ -189,9 +258,6 @@ test("a low-frequency source quiet for a week is not late, while a daily one is"
   assert.ok(!group.unknown.some(s => s.id === monthly), "and it is not reported at all");
   assert.ok(group.overdue.some(s => s.id === daily), "a daily source quiet for a week is overdue");
   assert.deepEqual(await followUps(daily), [], "being late is not a daily follow-up: it may never end by itself");
-  const report = await weekly();
-  assert.match(report, /超出自身更新节奏（先对照原站/);
-  assert.match(report, new RegExp(`${daily}）：近 7 天没有新内容，平时约 1 天一条（7 倍）`));
 });
 
 test("a source without enough history to have a rhythm stays visible instead of being called fine", async () => {
@@ -202,12 +268,7 @@ test("a source without enough history to have a rhythm stays visible instead of 
   assert.ok(group.unknown.some(s => s.id === thin), "two dated days are not a rhythm");
   assert.ok(group.unknown.some(s => s.id === never), "a source that never produced anything is visible too");
   assert.ok(!group.overdue.some(s => s.id === thin || s.id === never));
-  assert.match(rhythmText(group.unknown.find(s => s.id === thin)!), /近 7 天 \d+ 次抓取、0 条新内容；窗口内可比较的历史只有 2 天/);
-  assert.match(rhythmText(group.unknown.find(s => s.id === never)!), /近 7 天 \d+ 次抓取、0 条新内容；从未收到过内容/);
   assert.deepEqual([...await followUps(thin), ...await followUps(never)], []);
-  const report = await weekly();
-  assert.match(report, new RegExp(`${thin}）：近 7 天 \\d+ 次抓取、0 条新内容；窗口内可比较的历史只有 2 天`));
-  assert.match(report, new RegExp(`${never}）：近 7 天 \\d+ 次抓取、0 条新内容；从未收到过内容`));
 });
 
 // Which days count as output: a first import is the one day it arrived, only the rhythm window counts,
@@ -276,13 +337,12 @@ test("collection failures stay reported on their own, also when the source is pa
   assert.ok(!group.unstable.some(s => s.id === broken), "listed once, as failing, not also as failing often");
   assert.ok(group.overdue.some(s => s.id === broken), "a failed source past its rhythm is not excused by its silence");
   assert.deepEqual((await followUps(broken)).map(f => f.key), [`sources.failing.${broken}`]);
-  assert.match(await weekly(), new RegExp(`超出自身更新节奏[^\\n]*${broken}`));
 });
 
 // Ways closing a source follow-up as "not to be fixed" goes wrong: it still shows in the digest; it is
 // accepted without a reason, or for a follow-up that bundles many records (it would also hide records that
 // arrive later) or for an alert; it leaves no audit trail or cannot be undone; it outlives the problem, so a
-// later recurrence is never shown again; the weekly report drops it or hides why.
+// later recurrence is never shown again.
 test("a source follow-up closed as not to be fixed leaves the digest until it is restored or goes away", async () => {
   const blocked = await source("blocked", "editorial", new Date(now));
   const KEY = `sources.failing.${blocked}`;
@@ -309,7 +369,6 @@ test("a source follow-up closed as not to be fixed leaves the digest until it is
     await dismissFollowUp(KEY, "原站屏蔽机房出口，改用其他信源", "test", now);
     assert.ok(!(await digest()).includes(blocked));
     assert.ok(!(await digest()).includes(blocked), "still closed the next day while the problem lasts");
-    assert.match(await weekly(), new RegExp(`${blocked}）：连续失败 9 次，HTTP 403（已判定不修：原站屏蔽机房出口，改用其他信源）`));
 
     assert.ok(await restoreFollowUp(KEY, "原站恢复访问", "test"));
     assert.ok((await digest()).includes(blocked));
@@ -343,4 +402,107 @@ test("a source closure covers its observed history, not new failures under the s
     VALUES(${id},${new Date(now+60_000)},${new Date(now+61_000)},'ok',${sql.json({detailAttempts:10,detailFailures:2})})`;
   assert.ok((await collectFindings(now+120_000)).some(f=>f.key===key));
   assert.equal((await dismissedFollowUps())[key],undefined,"new detail failures reopen the same source/problem without waiting seven days");
+});
+
+// 10-19: closures judging a condition acceptable (YouTube RSS 404s a few times a day, one MIT article's
+// presentation mismatch recorded on every run, by-rule undated HN posts) reopened within hours, so the
+// digest listed and woke Codex for the same judged condition every day. Ways an accepted closure goes
+// wrong: the next failure of that same condition reopens it; it hides the condition forever, never judged
+// again; it hides a source that stops working altogether (a different problem).
+test("a closure accepting an ongoing condition holds through its new failures for a week, then it is judged again", async () => {
+  const id = await source("accepted-ongoing");
+  const key = `sources.details.${id}`;
+  await detailRun(id, 20, 10);
+  await dismissFollowUp(key, "原站偶发超时，下一轮即恢复", "test", now, "ongoing");
+  const failAt = async (at: number) => sql`INSERT INTO fetch_runs(source_id,started_at,finished_at,status,detail)
+    VALUES(${id},${new Date(at)},${new Date(at + 1000)},'ok',${sql.json({ detailAttempts: 10, detailFailures: 2 })})`;
+  const closed = async (at: number) => !!(await dismissedFollowUps(await collectFindings(at), at))[key];
+  await failAt(now + 60_000);
+  assert.ok(await closed(now + 120_000), "a new failure of the accepted condition does not reopen it");
+  await failAt(now + 6 * 86400_000);
+  assert.ok(await closed(now + 6 * 86400_000 + 60_000));
+  assert.equal(await closed(now + 7 * 86400_000 + 60_000), false, "after a week the condition is listed and judged again");
+
+  await sql`UPDATE sources SET health = 'failing', fail_count = 9, last_error = 'HTTP 403' WHERE id = ${id}`;
+  try {
+    const failing = (await collectFindings(now + 120_000)).map(f => f.key);
+    assert.ok(failing.includes(`sources.failing.${id}`), "a source that stops working is a separate follow-up");
+    assert.equal((await dismissedFollowUps(await collectFindings(now + 120_000), now + 120_000))[`sources.failing.${id}`], undefined);
+  } finally { await sql`UPDATE sources SET health = 'ok', fail_count = 0, last_error = NULL WHERE id = ${id}`; }
+});
+
+// 10-21 the noon patrol paused Claude's official YouTube over a flaky feed; the owner learned of it only at the
+// end of an unrelated message. The Monday message names what is still paused or was partly excluded this week.
+test("the Monday message names what was done to the sources this week, with who and why", async () => {
+  const paused = await source("paused-by-agent");
+  const together = await source("paused-in-the-same-review");
+  const fenced = await source("fenced-in-admin");
+  const resumed = await source("paused-then-resumed");
+  await sql`UPDATE sources SET enabled = false, health = 'paused' WHERE id IN (${paused}, ${together})`;
+  const at = new Date(now - 2 * 86400_000);
+  const update = (id: string, actor: string, reason: string, before: object, after: object) =>
+    sql`INSERT INTO audit_log(actor,action,subject,reason,before,after,created_at) VALUES(${actor},'source.update',${`source:${id}`},${reason},${sql.json(before as never)},${sql.json(after as never)},${at})`;
+  await update(paused, "ops-script", "订阅源反复 404，按授权暂停", { enabled: true }, { enabled: false });
+  await update(together, "ops-script", "订阅源反复 404，按授权暂停", { enabled: true }, { enabled: false });
+  await update(fenced, "admin:ou_test", "这一篇原文 404，只排除这一篇", { config: { feedUrl: "x" } }, { config: { feedUrl: "x", denyUrlPrefixes: ["https://example.test/dead"] } });
+  // A second exclusion on the same source later that week is another line, not another source.
+  await update(fenced, "ops-script", "又一篇原文 404", { config: { feedUrl: "x", denyUrlPrefixes: ["https://example.test/dead"] } }, { config: { feedUrl: "x", denyUrlPrefixes: ["https://example.test/dead", "https://example.test/gone"] } });
+  await update(resumed, "ops-script", "误停", { enabled: true }, { enabled: false });
+  // A form saved again on a source paused before this week repeats enabled=false; it was not paused this week.
+  const earlier = await source("paused-before-this-week");
+  await sql`UPDATE sources SET enabled = false, health = 'paused' WHERE id = ${earlier}`;
+  await update(earlier, "admin:ou_test", "改一下名字", { enabled: false, name: "旧名" }, { enabled: false, name: earlier });
+  const created = await source("added-this-week", "editorial", new Date(now));
+  await sql`INSERT INTO audit_log(actor,action,subject,created_at) VALUES('ops-script','source.create',${`source:${created}`},${at})`;
+  const followUp = (action: string, key: string, reason: string) =>
+    sql`INSERT INTO audit_log(actor,action,subject,reason,after,created_at) VALUES('ops-script',${action},${`followup:${key}`},${reason},${action === "followup.dismiss" ? sql.json({ title: `「${key}」缺发布时间` }) : null},${new Date(now - 3600_000)})`;
+  await followUp("followup.dismiss", `${T}-kept`, "原文页本身没有发布时间");
+  await followUp("followup.dismiss", `${T}-undone`, "看错了");
+  await followUp("followup.restore", `${T}-undone`, "重新跟进");
+  const text = (await weekly())!;
+  assert.match(text, new RegExp(`本周新增信源 1 个：${created}$`, "m"));
+  assert.match(text, new RegExp(`本周看过、决定先不修的信源问题 \\d+ 个：.*「${T}-kept」缺发布时间`));
+  assert.doesNotMatch(text, new RegExp(`${T}-undone`), "a closure taken back is not listed");
+  assert.match(text, new RegExp(`本周停用、现在仍停着的信源 2 个：\\n· ${paused}、${together}（AI，[^）]+）：订阅源反复 404，按授权暂停`));
+  assert.match(text, new RegExp(`本周排除了部分入口的信源 1 个：\\n· ${fenced}（后台，[^，]+，排除 https://example\\.test/dead）：这一篇原文 404，只排除这一篇\\n· ${fenced}（AI，[^，]+，排除 https://example\\.test/gone）：又一篇原文 404`));
+  assert.doesNotMatch(text, new RegExp(`· ${resumed}`), "a source enabled again is not listed as paused");
+  assert.doesNotMatch(text, new RegExp(`· ${earlier}`), "a source paused before this week is not listed as paused this week");
+});
+
+test("sources only a module uses are named with their use, and their items are not the news collected", async () => {
+  const collected = async () => /^收录文章 .*$/m.exec((await weekly())!)![0];
+  const before = await collected();
+  const watched = await source("module-only", "isolated");
+  await sql`UPDATE sources SET uses = ${["watch"]} WHERE id = ${watched}`;
+  await material(watched, "module-only-item");
+  const paused = await source("module-only-paused", "isolated");
+  await sql`UPDATE sources SET uses = ${["watch"]}, enabled = false, health = 'paused' WHERE id = ${paused}`;
+  await sql`INSERT INTO audit_log(actor,action,subject,reason,before,after,created_at) VALUES('ops-script','source.update',${`source:${paused}`},'账号设为私密',${sql.json({ enabled: true })},${sql.json({ enabled: false })},${new Date(now - 86400_000)})`;
+  assert.equal(await collected(), before);
+  assert.match((await weekly())!, new RegExp(`· ${paused}（AI，[^，）]+，只给盯梢用）：账号设为私密`));
+});
+
+test("isolated sources with active module uses are monitored by sourceHealth and daily follow-ups, while unused isolated sources stay out", async () => {
+  const usedFailing = await source("iso-used-failing", "isolated", new Date(now));
+  const usedUndated = await source("iso-used-undated", "isolated", new Date(now));
+  const usedQuiet = await source("iso-used-quiet", "isolated");
+  const unusedFailing = await source("iso-unused-failing", "isolated", new Date(now));
+  await sql`UPDATE sources SET uses = ${["watch"]} WHERE id IN ${sql([usedFailing, usedUndated, usedQuiet])}`;
+  await sql`UPDATE sources SET health = 'failing', fail_count = 6, last_error = 'HTTP 403' WHERE id IN ${sql([usedFailing, unusedFailing])}`;
+  await material(usedUndated, "iso-undated-item", null);
+
+  const group = await quietGroup("isolated");
+  assert.equal(group.name, "模块专用");
+  assert.ok(group.failing.some((s) => s.id === usedFailing), "failing isolated source with active uses is surfaced");
+  assert.ok(!group.failing.some((s) => s.id === unusedFailing), "isolated source without uses stays excluded");
+  assert.ok(group.unknown.some((s) => s.id === usedQuiet), "quiet isolated source with active uses is tracked for patrol");
+  assert.deepEqual(group.undated, [], "editorial-only undated checks do not apply to isolated sources");
+  assert.deepEqual(group.revisions, [], "editorial-only revision checks do not apply to isolated sources");
+
+  const [f, ...more] = await followUps(usedFailing);
+  assert.equal(more.length, 0);
+  assert.equal(f?.key, `sources.failing.${usedFailing}`);
+  assert.equal(f?.title, `模块专用信源「${usedFailing}」连续抓取失败`);
+  assert.deepEqual(await followUps(usedUndated), [], "undated isolated source emits no follow-up");
+  assert.deepEqual(await followUps(unusedFailing), [], "unused isolated source emits no follow-up");
 });
