@@ -12,12 +12,17 @@
 // A finding with agentOnly is still now or today, but it only wakes the agent: nothing is sent when it
 // opens, nothing is sent when it clears, and it stays off the 09:00 digest.
 // With an agent taking the alerts (notify/agent.ts), a now or today problem that is not the owner's own
-// (Finding.owner) is handed to the agent instead. The owner hears of it when the same problem is handed over
-// a third time in a day, or when it is still open HANDED_MS after the handoff, with the reminders above but no
-// recovery: ending it was the agent's work, not the owner's. An incident the agent judged not a fault (holdAlert)
-// is not told before its hold ends. The agent is not woken for what is the owner's alone (owner "only" or
-// "private"). While the channel to the agent fails, the owner hears everything again, recoveries included.
-// The shared hub owns serial execution and retry; accepted events are never dispatched again here.
+// (Finding.owner) is handed to the agent instead, and once more if it is still open HANDED_MS later and the owner
+// was not told of it meanwhile: the first round has long ended by then. The owner hears of it when the same problem
+// comes back for a third time in a day, or when it is still open AGAIN_MS after the second handoff, with the
+// reminders above but no recovery: ending it was the agent's work, not the owner's. An incident the agent holds
+// (holdAlert: judged not a fault, waiting for the owner's answer to its card, or for a booked recheck) is not handed
+// over again (unless that was already on its way), told or repeated before the hold ends; the hub's receipts do not
+// come back here, so the agent places the hold itself, and what the owner is then told does not say whether the
+// agent is still on it. The agent is not woken for what is the owner's alone (owner "only" or "private"). While the
+// channel to the agent fails, the owner hears everything again, recoveries included.
+// The shared hub owns serial execution and retry; an accepted event is never dispatched again here (an incident
+// handed over once more is an event of its own).
 // Delivery goes through sendAlert (alert webhook or ops chat, internal-chat fallback; off unless FEISHU_INTERNAL_ENABLED).
 import { collectionEnabled, modelCallsEnabled } from "../config.ts";
 import { randomUUID } from "node:crypto";
@@ -42,10 +47,12 @@ import { SOURCE_PROBLEMS, sourceHealth } from "../sources/health.ts";
 
 const REPEAT_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, today: 24 * 3600_000 };
 /**
- * How long the agent has a problem before the owner hears of it too: readers affected now, the first hourly
+ * How long the agent has a problem before it is handed over once more: readers affected now, the first hourly
  * reminder; otherwise time to ship a fix and retry it once (10-19..10-21 the agent closed its alerts within 25 minutes).
  */
 const HANDED_MS: Record<Exclude<Level, "later">, number> = { now: 3600_000, today: 3 * 3600_000 };
+/** How long it has one handed over once more. On 12-25, of its last 120 rounds 95% began within 14 minutes and the longest took 25. */
+const AGAIN_MS = 3600_000;
 /** The handoff that tells the owner a problem keeps coming back, counted over a day; told at most once a day. */
 const RETURNS = 3;
 const DAY_MS = 86_400_000;
@@ -54,9 +61,10 @@ const LEVEL_RANK: Record<Level, number> = { later: 0, today: 1, now: 2 };
 const nearer = (open: AlertEntry | undefined, f: Finding) => f.stage !== undefined && open?.stage !== undefined && f.stage < open.stage;
 /**
  * An open problem told at one level that now needs a more urgent one (a provider's fault turning into the site's own),
- * or that is nearer its end.
+ * told as the agent's to end that is now the owner's (part of the site down, then all of it), or nearer its end.
  */
-const escalated = (open: AlertEntry, f: Finding) => (!!open.level && LEVEL_RANK[f.level] > LEVEL_RANK[open.level]) || nearer(open, f);
+const escalated = (open: AlertEntry, f: Finding) =>
+  (!!open.level && LEVEL_RANK[f.level] > LEVEL_RANK[open.level]) || (!!open.agentHas && !!f.owner) || nearer(open, f);
 
 // Read at call time: only an explicit "true" enables model alerts.
 const modelsOn = modelCallsEnabled;
@@ -622,6 +630,8 @@ interface AlertEntry {
   privateOwner?: true;
   privateNotice?: PrivateNotice;
   handedAt?: string;
+  /** When the hub took it once more, for not being ended in time (once per incident); null while it is yet to. */
+  againAt?: string | null;
   /** The owner was last told of it as the agent's to end. */
   agentHas?: boolean;
 }
@@ -649,7 +659,7 @@ async function returnsTold(now: number): Promise<Record<string, string>> {
   return Object.fromEntries(Object.entries(row?.value ?? {}).filter(([, at]) => now - Date.parse(at) < DAY_MS));
 }
 
-/** A handed-over incident the agent judged not a fault: until when and why. `since` ties it to that incident. */
+/** A handed-over incident the owner is not to hear of for now: until when and why. `since` ties it to that incident. */
 export interface HeldAlert { since: string; until: string; reason: string; by: string; at: string }
 
 async function savedHolds(): Promise<Record<string, HeldAlert>> {
@@ -659,21 +669,25 @@ async function savedHolds(): Promise<Record<string, HeldAlert>> {
 
 /**
  * The agent looked at an incident it was handed and judged it not a fault (10-25: a quiet Saturday morning
- * escalated as "停止收录"): the owner is not told of that incident before `until`, a day at most. Past it, or
- * for a later incident, the handoff runs as before. Audited.
+ * escalated as "停止收录"), or has asked the owner or booked a recheck (12-07: the card went out in 3 minutes, and
+ * the owner was still told the agent was stuck): the owner is not told of that incident before `until`, a day at
+ * most, nor reminded when told already. Past it, or for a later incident, the handoff runs as before, and the
+ * owner reads `reason` as what the agent found. Audited.
  */
 export async function holdAlert(key: string, reason: string, until: Date, actor: string, now = Date.now()): Promise<HeldAlert> {
   if (!reason?.trim()) throw new Error("reason is required");
   if (!(until.getTime() > now && until.getTime() <= now + DAY_MS)) throw new Error("hold until a time within the next day");
-  const open = (await alertState())[key];
-  if (!open?.handedAt || open.sentAt) throw new Error(`not an open incident the agent has and the owner was not told of: ${key}`);
+  const state = await alertState();
+  const open = state[key];
+  if (!open?.handedAt || (open.sentAt && !open.agentHas)) throw new Error(`not an open incident the agent has: ${key}`);
   const before = (await savedHolds())[key] ?? null;
   const held: HeldAlert = { since: open.since, until: until.toISOString(), reason: reason.trim(), by: actor, at: new Date(now).toISOString() };
   await sql.begin(async (tx) => {
-    // Merged by key in the row itself, so holds written at the same time all stand; ended ones are dropped here.
+    // Merged by key in the row itself, so holds written at the same time all stand; those of closed
+    // incidents are dropped here. An ended one stays while its incident is open: its reason is what the owner is told.
     await tx`INSERT INTO settings (key, value, updated_by) VALUES ('alerts.held', ${tx.json({ [key]: held } as never)}, ${actor})
              ON CONFLICT (key) DO UPDATE SET value = coalesce((SELECT jsonb_object_agg(k, v) FROM jsonb_each(settings.value) AS e(k, v)
-               WHERE (v->>'until')::timestamptz > ${new Date(now)}), '{}'::jsonb) || EXCLUDED.value,
+               WHERE k = ANY(${sql.array(Object.keys(state))}::text[])), '{}'::jsonb) || EXCLUDED.value,
                updated_by = EXCLUDED.updated_by, updated_at = now()`;
     await audit(actor, "alert.hold", `alert:${key}`, held.reason, before, held, { db: tx });
   });
@@ -741,6 +755,12 @@ export async function checkAlerts(now = Date.now()) {
   const handing = agentConfigured() && !all.some((f) => f.key === "webhook.transport");
   const returns = await returnsTold(now);
   const holds = await savedHolds();
+  // A problem that comes back can carry the `since` it had (the last article's time): a hold placed before this one
+  // was handed over is on the one before.
+  const holdOn = (key: string, open?: AlertEntry) => {
+    const last = holds[key];
+    return last && open?.handedAt && last.since === open.since && last.at >= open.handedAt ? last : undefined;
+  };
   const sent: string[] = [];
   async function tellPrivate(key: string, entry: AlertEntry, message: ReturnType<typeof formatAlert>, recovery = false) {
     const notice = entry.privateNotice ?? { ...message, id: `alert-private-${randomUUID()}`, recovery };
@@ -778,11 +798,13 @@ export async function checkAlerts(now = Date.now()) {
         continue;
       }
     }
+    const hold = holdOn(f.key, open);
+    const held = handing && !f.owner && !!hold && now < Date.parse(hold.until);
     if (handing && !f.owner && !open?.sentAt) {
       const handedAt = open?.handedAt ?? new Date(now).toISOString();
-      const hold = holds[f.key];
-      const held = !!hold && hold.since === open?.since && now < Date.parse(hold.until);
-      if (held || now - Date.parse(handedAt) < HANDED_MS[f.level]) {
+      const againAt = open?.againAt;
+      const late = !held && (againAt ? now - Date.parse(againAt) >= AGAIN_MS : now - Date.parse(handedAt) >= HANDED_MS[f.level]);
+      if (!late || !againAt) {
         // Before this round's handoff is published, the earlier ones of the day are counted.
         const earlier = open || returns[f.key] ? 0 : await handoffs(f.key, new Date(now - DAY_MS));
         if (earlier >= RETURNS - 1) {
@@ -791,12 +813,12 @@ export async function checkAlerts(now = Date.now()) {
           returns[f.key] = new Date(now).toISOString();
           sent.push(`${f.key}:repeated`);
         }
-        state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt };
+        state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt, againAt: late ? null : againAt };
         continue;
       }
     }
     const accountRefusal = f.key.startsWith(REFUSED_PREFIX) && open?.title === ACCESS_TITLE && f.title !== ACCESS_TITLE;
-    if (open?.sentAt && (f.once || now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) && !escalated(open, f) && !accountRefusal) continue;
+    if (open?.sentAt && (held || f.once || now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) && !escalated(open, f) && !accountRefusal) continue;
     const since = open ? new Date(open.since) : (f.since ?? new Date(now));
     // Claim AI was notified only after the hub actually accepts this incident's wake; persist the occurrence
     // timestamp first so a failed owner send or crash after waking cannot mint a second incident ID on retry.
@@ -807,12 +829,13 @@ export async function checkAlerts(now = Date.now()) {
         state[f.key] = entry;
         await saveAlertEntry(f.key, entry);
       }
-      woken = await wakeAgent({ ...f, since }, now);
+      woken = await wakeAgent({ ...f, since: open?.handedAt ? new Date(open.handedAt) : since }, now);
     }
     // A problem the agent has had and not closed: the owner learns it is the agent's, and for how long.
     const agentHas = handing && !f.owner && !!open?.handedAt;
     const shown = agentHas
-      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))} 还没解决`, action: "问问 AI 卡在哪了；需要你动手的它会说明，修好后不再另发通知" }
+      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt!))}${open.againAt ? "，派了两次" : ""}还没修好${hold ? `；它 ${beijingStamp(hold.at)} 说：${hold.reason}` : "，也没说卡在哪"}`,
+          action: "有 AI 发来的卡片没回，就先回卡片；没有就把这条发给 AI 接着查。修好后不再另发通知" }
       : woken
         ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
         : f;
@@ -820,7 +843,7 @@ export async function checkAlerts(now = Date.now()) {
     const msg = nearer(open, f) ? formatAlert(shown, new Date(now), now) : formatAlert(shown, since, now, !!open?.sentAt);
     const entry = { ...open, title: f.title, since: since.toISOString(), stage: f.stage };
     if (f.owner === "private") {
-      await tellPrivate(f.key, { ...entry, privateOwner: true }, msg);
+      await tellPrivate(f.key, { ...entry, privateOwner: true, agentHas: false }, msg);
       continue;
     }
     await sendAlert(msg.title, msg.lines);
@@ -872,7 +895,16 @@ export async function checkAlerts(now = Date.now()) {
   // Revisit every open incident: a crash between saving the owner's alert and dispatching cannot lose it.
   // Transport receipts retain IDs across uncertain responses, independently from owner reminders.
   for (const f of all) if (f.level !== "later" && f.key !== "webhook.transport" && f.owner !== "only" && f.owner !== "private" && state[f.key]) {
-    await wakeAgent({ ...f, since: new Date(state[f.key]!.since) }, now);
+    const entry = state[f.key]!;
+    // The handoff tells incidents apart where `since` cannot: the hub takes an ID once.
+    const incident = { ...f, since: new Date(entry.handedAt ?? entry.since) };
+    // Once more only after the first, and then held or not: its hour begins when the hub has it, and a timeout may
+    // mean that it has.
+    if (!(await wakeAgent(incident, now)) || entry.againAt !== null) continue;
+    const hold = holdOn(f.key, entry);
+    const left = hold ? `上次留的话（${beijingStamp(hold.at)}）：${hold.reason}` : "没有收到进展";
+    if (await wakeAgent(incident, now, `${beijingStamp(entry.handedAt!)} 派过一次，到点还没好；${left}`))
+      await saveAlertEntry(f.key, { ...entry, againAt: new Date(now).toISOString() });
   }
   await flushAgentEvents();
   return { open: Object.keys(state), sent };
