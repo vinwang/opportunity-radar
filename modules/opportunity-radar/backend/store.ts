@@ -17,6 +17,7 @@ import { aiSettings, aiAvailable, researchModel } from "./ai.ts";
 import { applyDemand } from "./demand-worker.ts";
 import { attachInquiries } from "./inquiry-view.ts";
 import { sourceQuality } from "./source-quality.ts";
+import { attachOpportunityProgress, initializeOpportunityBaselines, lockOpportunityMutations, recordOpportunityBaseline, recordOpportunityChange } from "./card-followup.ts";
 
 export type Tx = postgres.TransactionSql;
 export type Db = postgres.Sql;
@@ -94,6 +95,11 @@ export async function initialize(db: Db) {
         and col_description(attrelid,attnum) is not null) as installed`;
     if (!qualityComments.installed)
       await tx.unsafe(await readFile(new URL("../db/0015_quality_comments.sql", import.meta.url), "utf8")).simple();
+    const [opportunityEvents] = await tx`select to_regclass('radar.opportunity_events') is not null as installed`;
+    if (!opportunityEvents.installed) {
+      await tx.unsafe(await readFile(new URL("../db/0016_opportunity_events.sql", import.meta.url), "utf8")).simple();
+      await initializeOpportunityBaselines(tx);
+    }
   });
 }
 
@@ -201,6 +207,9 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
       Setting[]
     >`select product_key,domain,reason,ratings,risks,version from radar.product_settings`;
     const blocked = new Set(settings.filter((s) => s.reason === "dismiss" || s.risks.length).map((s) => s.productKey));
+    const totalLinks = new Map<number, number>();
+    for (const link of links) totalLinks.set(link.cardId, (totalLinks.get(link.cardId) ?? 0) + 1);
+    await attachOpportunityProgress(q, cards, evidence, feeds, blocked, now, totalLinks);
     const ranked = cards
       .filter(
         (c) =>
@@ -465,8 +474,10 @@ export async function withdraw(tx: Tx, id: number, revision?: number) {
 }
 
 export async function review(tx: Tx, id: number, input: ReviewInput) {
+  await lockOpportunityMutations(tx);
   const [current] = await tx`select supply_locked from radar.evidence where id=${id} and not withdrawn for update`;
-  if (!current || !(await evidenceList(tx, [id])).length) throw notCurrent();
+  const [previous] = await evidenceList(tx, [id]);
+  if (!current || !previous) throw notCurrent();
   if (current.supplyLocked && input.kind === "pain") throw new Problem("该来源为供给监测，不可当作买家反馈");
   const proof = input.confirmed && input.level >= 2 ? input.proofFor : null;
   if (proof && !(await tx`select 1 from radar.links where evidence_id=${id} and card_id=${proof} for share`).length)
@@ -481,10 +492,16 @@ export async function review(tx: Tx, id: number, input: ReviewInput) {
   if (input.kind === "pain" && !input.resolved)
     await tx`update radar.demand_reviews set revision=revision+1
       where evidence_id=${id} and revision=${input.revision} and state='ready' and vote->>'kind' in ('pain','repeat')`;
-  if (input.confirmed) await tx`insert into radar.activity(event,evidence_id) values('review',${id})`;
+  if (input.confirmed) {
+    await tx`insert into radar.activity(event,evidence_id) values('review',${id})`;
+    await recordOpportunityChange(tx, id, previous);
+  }
 }
 
 export async function saveCard(tx: Tx, input: CardInput, id?: number, productKey?: string) {
+  await lockOpportunityMutations(tx);
+  const existing = id != null;
+  let oldLinks = new Set<number>();
   const { evidenceIds, version, ...c } = input;
   if (evidenceIds.length) {
     const available = await evidenceList(tx, evidenceIds);
@@ -512,6 +529,7 @@ export async function saveCard(tx: Tx, input: CardInput, id?: number, productKey
     if (!updated.length) throw notCurrent();
     // During a permission outage hidden links must survive editing the visible part of a card.
     const linked = await tx`select evidence_id from radar.links where card_id=${id}`;
+    oldLinks = new Set(linked.map((l) => l.evidenceId));
     const removed = (
       await evidenceList(
         tx,
@@ -534,6 +552,14 @@ export async function saveCard(tx: Tx, input: CardInput, id?: number, productKey
     await tx`insert into radar.links(card_id,evidence_id)
     select ${id}, e.id from radar.evidence e where e.id=any(${evidenceIds}::int[]) and ${availableEvidence(tx)} on conflict do nothing`;
   const evidence = await evidenceList(tx, evidenceIds);
+  if (existing) {
+    const added = evidence.filter((e) => !oldLinks.has(e.id) && e.confirmed).sort((a,b) => a.id - b.id);
+    const later = new Set(added.map((e) => e.id));
+    for (const item of added) {
+      later.delete(item.id);
+      await recordOpportunityChange(tx, item.id, null, id, later);
+    }
+  } else await recordOpportunityBaseline(tx,id!);
   const { score, level, unknown } = assess(
     { id, ...c, updatedAt: new Date().toISOString() } as Opportunity,
     evidence.map((e) => onlyThisTask(e, id!)),

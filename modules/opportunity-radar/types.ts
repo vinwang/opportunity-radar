@@ -88,7 +88,27 @@ export interface Assessment {
   missing: string[];
   trend: { d7: number; d30: number; d90: number };
 }
+export type OpportunityEventKind = "demand" | "intent" | "spend" | "pilot" | "counter" | "due";
+export type OpportunityEvent = {
+  key: string; kind: OpportunityEventKind; evidenceId: number | null;
+  recordedAt: string | null; dueOn: string | null; acknowledgedAt: string | null; pending: boolean;
+};
+export type DemandWindow = {
+  start: string; end: string; originalRows: number; originalBackfill: number; reviewed: number; confirmedPain: number;
+  authors: number; threads: number; unknownAuthors: number;
+  firstCollected: number; fresh: number; backfill: number; unknownOriginalTime: number;
+  onlineSources: number; coveredSources: number; completeSourceDays: number; loggedComplete: number;
+  loggedIncomplete: number; legacyComplete: number;
+};
+export type DemandComparison = {
+  days: 7 | 30; current: DemandWindow; previous: DemandWindow; comparable: boolean;
+  change: number | null; reason: string;
+};
+export type OpportunityProgress = {
+  unknownPublished: number; today: DemandWindow; comparisons: DemandComparison[]; events: OpportunityEvent[];
+};
 export interface Card extends Opportunity {
+  progress?: OpportunityProgress;
   assessment: Assessment;
   evidenceIds: number[];
   recommended: boolean;

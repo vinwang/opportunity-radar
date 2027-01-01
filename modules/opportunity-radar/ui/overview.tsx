@@ -1,3 +1,4 @@
+import { OpportunityNotices } from "./followup.tsx";
 import { useEffect, useId, useState } from "react";
 import { beijingDate } from "@aihot/contracts/time";
 import type { EvidenceKind } from "../types.ts";
@@ -157,6 +158,7 @@ export function Today({ w, view }: { w: Workspace; view: string }) {
   const recall = d.evidence.filter(checkAgain);
   return (
     <>
+      <OpportunityNotices w={w} />
       {d.business ? (
         <ProductBoard w={w} view={view} figure={<Lens />} />
       ) : (

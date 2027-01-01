@@ -2479,3 +2479,12 @@ pre,
     background: white;
   }
 }
+
+.opportunity-notices .notice-row { padding: 10px 0; border-top: 1px solid var(--line); align-items: center; gap: 12px; }
+.opportunity-notices .notice-row strong, .opportunity-notices .notice-row small { display: block; }
+.opportunity-notices .notice-row .card-open { min-width: 0; text-align: left; }
+.opportunity-notices .notice-row .btn { flex-shrink: 0; }
+.opportunity-trend .line { flex-wrap: wrap; margin: 12px 0; }
+.opportunity-trend .quality-table-wrap { overflow-x: auto; }
+.opportunity-trend .trend-table { width: 100%; border-collapse: collapse; text-align: left; }
+.opportunity-trend .trend-table th, .opportunity-trend .trend-table td { padding: 8px; border-bottom: 1px solid var(--line); }

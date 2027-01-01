@@ -73,8 +73,8 @@ test("upgrading an existing private library preserves progress, reviews and link
     await db`insert into radar.cards(title,buyer,problem,alternative,gap,channel,next_step,stop_rule,decision,rationale,ratings)
     values('已有线索','团队','重复','手工','耗时','社区','询问','无损失','watch','待核','{"fit":1}') returning id`;
   const [proof] =
-    await db`insert into radar.evidence(platform,external_id,thread_id,type,url,title,body,historical,kind,level,reason,proof_for,confirmed)
-    values('hn','42','1','comment','https://example.org/t#42','历史','原摘要',true,'pain',2,'已核实询价',${card.id},true) returning id`;
+    await db`insert into radar.evidence(platform,external_id,thread_id,type,url,title,body,historical,kind,level,reason,proof_for,confirmed,author_key)
+    values('hn','42','1','comment','https://example.org/t#42','历史','原摘要',true,'pain',2,'已核实询价',${card.id},true,'legacy-author') returning id`;
   await db`insert into radar.links values(${card.id},${proof.id})`;
   await db`insert into radar.origins values(${source.id},${proof.id})`;
   await db`insert into radar.decisions(card_id,decision,note,score,unknown,level,snapshot)
@@ -122,6 +122,18 @@ test("upgrading an existing private library preserves progress, reviews and link
     where attrelid='radar.origins'::regclass and attname='first_seen_at'`;
   assert.equal(comments.length, 7);
   assert.ok(comments.every((r) => /[\u4e00-\u9fff]/.test(r.note)));
+  const baselines = await db`select baseline,kind,occurred_at,acknowledged_at from radar.opportunity_events where card_id=${card.id}`;
+  assert.equal(baselines.length,4);
+  assert.ok(baselines.every((r) => r.baseline && r.occurredAt == null && r.acknowledgedAt == null));
+  assert.deepEqual((await dashboard(db,false)).cards.find((c) => c.id === card.id)?.progress?.events,[]);
+  // An unchanged semantic fact reviewed again after original content revision
+  // does not reconstruct a pre-upgrade reminder.
+  const { review } = await import("../backend/store.ts");
+  await db`update radar.evidence set confirmed=false,proof_for=null,revision=revision+1 where id=${proof.id}`;
+  const [revised] = await db`select revision from radar.evidence where id=${proof.id}`;
+  await db.begin((tx) => review(tx,proof.id,{revision:revised.revision,kind:"pain",level:2,cost:false,reason:"核对同一旧询价",
+    group:null,confirmed:true,proofFor:card.id,resolved:false}));
+  assert.equal((await db`select event_key from radar.opportunity_events where not baseline and card_id=${card.id}`).length,0);
 });
 
 test("48-hour manual source trial · isolated schedule, expiry, recovery and API request limits", async (t) => {
@@ -2323,4 +2335,149 @@ test("信源分组：跨组与授权拒绝，定时执行，周期、暂停和�
   assert.equal((await byId(supply)).nextAt, null);
   assert.equal((await byId(supply)).enabled, false);
   assert.equal((await byId(broad)).enabled, true);
+});
+
+test("私有机会变化：实际确认、批量新关联、原卡证据升级、到期及持久已读；拒绝越权或猜测键", async (t) => {
+  const { db, dir, cleanup } = await isolated(t);
+  await initialize(db);
+  const access = randomUUID();
+  const host = "127.0.0.1:3079";
+  let app = privateApi(db, { port: 3079, build: dir, access, youtube: false, workerOk: () => false });
+  cleanup.defer(() => app.close());
+  const post = (url: string, payload: object, authorization = "", origin = "http://" + host) =>
+    app.inject({ method:"POST", url, payload, headers:{host,authorization,origin,"x-radar":"1","content-type":"application/json"} });
+  const login = async () => "Bearer " + (await post("/api/login", {access})).json().session;
+  let auth = await login();
+  const get = (authorization = auth) => app.inject({method:"GET",url:"/api/workspace",headers:{host,authorization}});
+  const snapshot = async () => {
+    const res = await get();
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json<Dashboard>();
+  };
+  const evidence = (id: string, title: string, authorKey: string, platform = "hn") => ({
+    externalId: id, threadId: id, platform, type: "comment", url:"https://example.org/" + id,
+    title, text:"我每周手动核对订单：" + title, authorKey, publishedAt: new Date().toISOString(),
+  });
+  const add = async (value: ReturnType<typeof evidence>) => {
+    const res = await post("/api/evidence", value, auth);
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json().id as number;
+  };
+  const fields = {
+    title:"实际核实机会", buyer:"工作室", problem:"对账", alternative:"手工", gap:"时间", channel:"公开社区",
+    nextStep:"问实际成本", stopRule:"免费方案足够则停", rationale:"待重新核实", decision:"watch",
+    reviewOn:"2020-01-01", ratings:{},
+  };
+  const a = await add(evidence("a","原始困难甲","first"));
+  const b = await add(evidence("b","原始困难乙","second"));
+  const c = await add(evidence("c","反证丙","third"));
+  const created = await post("/api/cards",{...fields,evidenceIds:[a,b,c]},auth);
+  assert.equal(created.statusCode,200,created.body);
+  const cardId = created.json().id as number;
+  const current = async () => (await snapshot()).cards.find((card) => card.id === cardId)!;
+  const reviewOne = async (id: number, values: Record<string, unknown> = {}) => {
+    const row = (await snapshot()).evidence.find((e) => e.id === id)!;
+    const res = await post("/api/evidence/" + id + "/review", {
+      revision:row.revision, kind:"pain",level:1,cost:false,confirmed:true,proofFor:null,group:null,resolved:false,
+      reason:"实际人工核对这项证据",...values,
+    },auth);
+    assert.equal(res.statusCode,200,res.body);
+  };
+  const ack = (key: string, authorization = auth, target = cardId, origin?: string) =>
+    post("/api/cards/" + target + "/acknowledge",{key},authorization,origin);
+  assert.equal((await get("")).statusCode,401);
+  assert.equal((await current()).progress?.events.filter((e) => e.pending).length,1);
+  assert.equal((await current()).progress?.events[0].kind,"due");
+  assert.equal((await db`select event_key from radar.opportunity_events`).length,0); // GET does not create receipts
+  const due = (await current()).progress!.events[0];
+  assert.equal((await ack(due.key,"")).statusCode,401);
+  assert.equal((await ack(due.key,auth,cardId,"https://other.example.org")).statusCode,403);
+  assert.equal((await ack("0".repeat(64))).statusCode,409);
+  assert.equal((await ack(due.key)).statusCode,200);
+  const auth2 = await login();
+  assert.equal((await ack(due.key,auth2)).statusCode,200);
+  await reviewOne(a);
+  await reviewOne(a,{reason:"第二次核对同一内容，不是新事实"});
+  await reviewOne(b,{person:"同一跨平台人工代号"});
+  await reviewOne(b,{level:2,proofFor:cardId,person:"同一跨平台人工代号"});
+  await reviewOne(b,{level:3,proofFor:cardId,person:"同一跨平台人工代号"});
+  await reviewOne(b,{level:4,proofFor:cardId,person:"同一跨平台人工代号",reason:"人工核实本方案试点实际付款的证据"});
+  await reviewOne(c,{kind:"counter",level:0,reason:"核实已有替代，仍待评估"});
+  let events = (await current()).progress!.events;
+  assert.deepEqual(events.filter((e) => e.pending).map((e) => e.kind).sort(),["counter","demand","demand","pilot"]);
+  assert.equal(events.filter((e) => e.kind === "intent").length,1);
+  assert.equal(events.find((e) => e.kind === "intent")?.pending,false);
+  const pilot = events.find((e) => e.kind === "pilot")!;
+  assert.equal((await ack(pilot.key)).statusCode,200);
+  const [receipt] = await db`select acknowledged_at from radar.opportunity_events where event_key=${pilot.key}`;
+  assert.equal((await ack(pilot.key,auth2)).statusCode,200);
+  assert.deepEqual((await db`select acknowledged_at from radar.opportunity_events where event_key=${pilot.key}`)[0],receipt);
+  // Real process reconstruction of the same private API (session must log in again) preserves the ack.
+  await app.close();
+  app = privateApi(db, { port:3079,build:dir,access,youtube:false,workerOk:()=>false });
+  auth = await login();
+  assert.equal((await current()).progress!.events.find((e) => e.key === pilot.key)?.pending,false);
+  const x = await add(evidence("x","新关联困难丁","dup","hn"));
+  const y = await add(evidence("y","新关联困难戊","dup","github"));
+  await reviewOne(x,{person:"新关联同一个人工身份"});
+  await reviewOne(y,{person:"新关联同一个人工身份"});
+  assert.equal((await current()).progress!.events.filter((e) => e.kind === "demand").length,2);
+  const update = async (values: Record<string,unknown> = {}) => {
+    const existing = await current();
+    const res = await post("/api/cards/" + cardId,{...fields,evidenceIds:[a,b,c,x,y],version:existing.updatedAt,...values},auth);
+    assert.equal(res.statusCode,200,res.body);
+  };
+  await update();
+  events = (await current()).progress!.events;
+  assert.equal(events.filter((e) => e.kind === "demand").length,3);
+  assert.equal(events.find((e) => e.evidenceId === x && e.kind === "demand")?.pending,true);
+  assert.ok(!events.some((e) => e.evidenceId === y));
+  await update({decision:"paused"});
+  assert.equal((await current()).progress!.events.length,0);
+  assert.equal((await ack(pilot.key)).statusCode,409);
+  await update();
+  assert.equal((await current()).progress!.events.find((e) => e.key === pilot.key)?.pending,false);
+  const row = (await snapshot()).evidence.find((e) => e.id === b)!;
+  assert.equal((await post("/api/evidence/" + b + "/withdraw",{revision:row.revision},auth)).statusCode,200);
+  events = (await current()).progress!.events;
+  assert.ok(!events.some((e) => e.evidenceId === b));
+  assert.equal((await ack(pilot.key)).statusCode,409);
+  // 新卡的旧已核事实基线不是事件，解除再关联及上游无关修订复核不能重发。
+  const { savePage } = await import("../backend/store.ts");
+  const feed = await addSource(db,{name:"离线测试源",kind:"hn",target:"test-workflow"},false);
+  const capture = { ...evidence("known","既有已核问题","existing"),type:"comment" as const };
+  const saved = await db.begin((tx) => savePage(tx,feed,"hn",[capture],{historical:false}));
+  const known = saved.ids.get("known")!;
+  await reviewOne(known);
+  const baselineCard = (await post("/api/cards",{...fields,title:"既有事实基线",reviewOn:null,evidenceIds:[known]},auth)).json().id as number;
+  let old = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  assert.deepEqual(old.progress!.events,[]);
+  const baselineRows = await db`select event_key,occurred_at,acknowledged_at from radar.opportunity_events where card_id=${baselineCard} and baseline`;
+  assert.equal(baselineRows.length,2);
+  assert.ok(baselineRows.every((r) => r.occurredAt == null && r.acknowledgedAt == null));
+  assert.equal((await ack(baselineRows[0].eventKey,auth,baselineCard)).statusCode,409);
+  assert.equal((await post("/api/cards/" + baselineCard,{...fields,reviewOn:null,evidenceIds:[],version:old.updatedAt},auth)).statusCode,200);
+  old = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  assert.equal((await post("/api/cards/" + baselineCard,{...fields,reviewOn:null,evidenceIds:[known],version:old.updatedAt},auth)).statusCode,200);
+  await db.begin((tx) => savePage(tx,feed,"hn",[{...capture,text:capture.text+"，原文补充标点。"}],{historical:false}));
+  await reviewOne(known);
+  old = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  assert.deepEqual(old.progress!.events,[]);
+  assert.equal((await db`select event_key from radar.opportunity_events where card_id=${baselineCard} and not baseline`).length,0);
+  await reviewOne(known,{level:2,proofFor:baselineCard});
+  const upgraded = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  const intentNotice = upgraded.progress!.events.find((e) => e.kind === "intent")!;
+  assert.ok(intentNotice.pending);
+  await db`update radar.sources set quarantined=true where id=${feed}`;
+  assert.equal((await ack(intentNotice.key,auth,baselineCard)).statusCode,409);
+  assert.deepEqual((await snapshot()).cards.find((row) => row.id === baselineCard)?.progress?.events,[]);
+  await db`update radar.sources set quarantined=false where id=${feed}`;
+  assert.equal((await ack(intentNotice.key,auth,baselineCard)).statusCode,200);
+  await db`update radar.sources set quarantined=true where id=${feed}`;
+  await db`update radar.sources set quarantined=false where id=${feed}`;
+  assert.equal((await snapshot()).cards.find((row) => row.id === baselineCard)?.progress?.events.find((e) => e.key === intentNotice.key)?.pending,false);
+
+  const persisted = await db`select event_key from radar.opportunity_events order by event_key`;
+  await get(); await get();
+  assert.deepEqual([...(await db`select event_key from radar.opportunity_events order by event_key`)], [...persisted]);
 });

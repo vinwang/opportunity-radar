@@ -34,6 +34,7 @@ import { configureAI } from "../backend/ai.ts";
 import { startDemand } from "../backend/demand-worker.ts";
 import { submitInquiries } from "../backend/inquiry-worker.ts";
 import { renderReport } from "../backend/report.ts";
+import { acknowledgeOpportunity, lockOpportunityMutations } from "../backend/card-followup.ts";
 
 const itemId = (params: unknown) =>
   z.object({ id: z.coerce.number().int().positive().max(2147483647) }).parse(params).id;
@@ -194,7 +195,10 @@ export function privateApi(
   app.post("/api/evidence/:id/withdraw", async (req) => {
     const id = itemId(req.params),
       { revision } = z.strictObject({ revision: z.int().positive() }).parse(req.body);
-    await db.begin((tx) => withdraw(tx, id, revision));
+    await db.begin(async (tx) => {
+      await lockOpportunityMutations(tx);
+      await withdraw(tx, id, revision);
+    });
     return { id };
   });
   const lookup = async (params: unknown, stamp?: string) => {
@@ -229,6 +233,7 @@ export function privateApi(
     if (p.assessment.blocked || p.feedback === "dismiss") throw new Problem("此方向已排除，请先恢复再保存", 409);
     if (!card.evidenceIds.some((id) => p.ids.includes(id))) throw new Problem("请保留至少一条本产品的原始需求反馈");
     const id = await db.begin(async (tx) => {
+      await lockOpportunityMutations(tx);
       await checkReferences(tx, p, d);
       return saveCard(tx, card, undefined, p.key);
     });
@@ -237,6 +242,12 @@ export function privateApi(
   app.post("/api/cards", async (req) => {
     const data = cardSchema.parse(req.body);
     return { id: await db.begin((tx) => saveCard(tx, data)) };
+  });
+  app.post("/api/cards/:id/acknowledge", async (req) => {
+    const id = itemId(req.params);
+    const { key } = z.strictObject({ key: z.string().regex(/^[a-f0-9]{64}$/) }).parse(req.body);
+    await db.begin((tx) => acknowledgeOpportunity(tx, id, key));
+    return { ok: true };
   });
   app.post("/api/cards/:id", async (req) => {
     const id = itemId(req.params),

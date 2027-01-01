@@ -3,6 +3,7 @@ import test from "node:test";
 import { marked } from "marked";
 import { renderReport } from "../backend/report.ts";
 import { summarizeSourceQuality } from "../backend/source-quality.ts";
+import { baselineFacts, demandComparisons, importantChanges, visibleEvents } from "../backend/card-followup.ts";
 import type { Card, DecisionLog, Evidence, Source } from "../types.ts";
 
 const generatedAt = "2026-12-26T16:05:00Z";
@@ -315,4 +316,97 @@ test("首收录来源解除关联后重建按当前关联时间计数，不虚�
     assert.equal(period.sources[1].evidence?.undatedAssociations, 1);
     assert.equal(period.uniqueEvidence, 0);
   }
+});
+
+test("机会样本比较使用完整北京时间等长窗口、实际覆盖和当前人工标签，拒绝回灌或基期零的伪增长", () => {
+  const now = new Date("2027-01-31T05:00:00Z");
+  const original = (id: number, date: string, changes: Partial<Evidence> = {}) =>
+    item(id, { publishedAt: date, discoveredAt: date, authorKey: "person-" + id, threadId: "discussion-" + id,
+      text: "实际困难 " + id, firstSourceId: 1, sourceIds: [1], ...changes });
+  const prior = original(1, "2027-01-17T16:00:00Z");
+  const a = original(2, "2027-01-23T16:00:00Z"); // 北京 24 日零时为当前窗口起点
+  const b = original(3, "2027-01-25T09:00:00Z");
+  const mirror = original(4, "2027-01-26T09:00:00Z", { text: a.text });
+  const same = original(5, "2027-01-27T09:00:00Z", { platform: "hn", authorKey: b.authorKey });
+  const today = original(6, "2027-01-30T16:00:00Z"); // 今日单列
+  const scope = { ...card, evidenceIds: [1,2,3,4,5,6] };
+  const coverage = [
+    { sourceId: 1, day: "2027-01-18", complete: 2, incomplete: 0, legacy: 0 },
+    { sourceId: 1, day: "2027-01-25", complete: 2, incomplete: 0, legacy: 0 },
+  ];
+  const track = [{ sourceId: 1, first: new Date("2026-10-01T00:00:00Z") }];
+  const base = [prior,a,b,mirror,same,today];
+  const calc = (items: Evidence[], history = coverage, hidden = false) => demandComparisons(scope, items, [source], history, track, now, hidden);
+  const result = calc(base);
+  const week = result.comparisons[0];
+  assert.equal(week.current.start, "2027-01-23T16:00:00.000Z");
+  assert.equal(week.previous.end, week.current.start);
+  assert.equal(week.current.end, "2027-01-30T16:00:00.000Z");
+  assert.equal(week.previous.authors, 1);
+  assert.equal(week.current.authors, 2);
+  assert.equal(week.current.threads, 2);
+  assert.equal(week.current.originalRows, 4);
+  assert.equal(week.change, 1);
+  assert.equal(result.today.authors, 1);
+  assert.equal(result.comparisons[1].change, null); // 30 日前窗无覆盖
+  assert.equal(calc(base, [{...coverage[0]}, {...coverage[1],complete:3}]).comparisons[0].change, null);
+  assert.equal(calc(base, coverage, true).comparisons[0].change, null);
+  assert.equal(calc(base.map((e) => e.id === 1 ? {...e, confirmed:false} : e)).comparisons[0].change, null);
+  const late = original(1, "2026-12-01T00:00:00Z", { discoveredAt: a.discoveredAt, historical:true });
+  const lateResult = calc([late,a,b,mirror,same,today]).comparisons[0];
+  assert.equal(lateResult.current.backfill, 1);
+  assert.equal(lateResult.previous.authors, 0);
+  assert.equal(lateResult.change, null);
+  const unknown = calc([{...prior,publishedAt:null},a,b,mirror,same,today]);
+  assert.equal(unknown.unknownPublished, 1);
+  assert.equal(unknown.comparisons[0].change, null);
+});
+
+test("重要变化只按实际新核别名、同卡付款等级和反证；确认、镜像、暂停、撤回及时消除重复提醒", () => {
+  const ts = new Date(generatedAt);
+  const a = item(1, { authorKey:"a", threadId:"A", text:"原始具体困难甲", level:1 });
+  const b = item(2, { authorKey:"b", threadId:"B", text:"原始具体困难乙", level:1 });
+  assert.equal(importantChanges(1, null, a, []).length, 1);
+  assert.equal(importantChanges(1, a, {...a, reason:"改写同一理由", revision:2}, [b]).length, 0);
+  assert.equal(importantChanges(1, null, {...b, authorKey:a.authorKey, platform:"hn"}, [a]).length, 0);
+  assert.equal(importantChanges(1, null, {...b, text:a.text}, [a]).length, 0);
+  assert.equal(importantChanges(1, null, {...b, threadId:a.threadId}, [a]).length, 0);
+  const demand = importantChanges(1, null, b, [a])[0];
+  const intent = {...b, level:2 as const, proofFor:1};
+  const intentEvent = importantChanges(1, b, intent, [a])[0];
+  assert.equal(intentEvent.kind, "intent");
+  const spend = {...intent, level:3 as const};
+  const paid = importantChanges(1, intent, spend, [a])[0];
+  assert.equal(paid.kind, "spend");
+  assert.equal(importantChanges(2, b, spend, [a]).length, 0);
+  const counter = importantChanges(1, null, {...a, kind:"counter", level:0}, [b])[0];
+  assert.equal(counter.kind, "counter");
+  const rows = [demand,intentEvent,paid].map((event) => ({ eventKey:event.key, cardId:1, evidenceId:2,
+    kind:event.kind, baseline:false, occurredAt:ts, dueOn:null, acknowledgedAt:null }));
+  const c = {...card, reviewOn:"2026-12-27"};
+  const get = (items = [a,spend], saved = c, recorded = rows, excluded = new Set<string>()) =>
+    visibleEvents(saved, items, recorded, excluded, ts);
+  const first = get();
+  assert.deepEqual(first.filter((v) => v.pending).map((v) => v.kind).sort(), ["demand","due","spend"]);
+  assert.equal(first.find((v) => v.kind === "due")?.recordedAt, null);
+  assert.equal(get([a,{...spend,revision:99}], {...c,title:"修改标题"}).find((v) => v.kind === "due")?.key, first.find((v) => v.kind === "due")?.key);
+  assert.equal(get([a], c).filter((v) => v.pending).length, 1);
+  assert.equal(get([a,spend], {...c,decision:"paused"}).length, 0);
+  assert.equal(get([a,spend], {...c,productKey:"excluded"}, rows, new Set(["excluded"])).length, 0);
+  const acknowledged = rows.map((r) => ({...r, acknowledgedAt:ts}));
+  assert.deepEqual(visibleEvents(c,[a,spend],acknowledged,new Set(),ts).filter((e) => e.pending).map((e) => e.kind),["due"]);
+});
+
+test("历史已核事实去重基线没有发生或确认时间，E4 基线同时保护低级支付与原证据键", () => {
+  const a = item(1,{authorKey:"known",threadId:"a",text:"已知需求",level:4,proofFor:1});
+  const b = item(2,{authorKey:"known",threadId:"b",text:"同一人另一条",level:1});
+  const rows = baselineFacts(1,[a,b]);
+  assert.equal(rows.filter((r) => r.kind === "demand").length,3); // 一个语义键、两条确切证据键
+  assert.equal(rows.filter((r) => r.kind === "intent").length,2);
+  assert.equal(rows.filter((r) => r.kind === "spend").length,2);
+  assert.equal(rows.filter((r) => r.kind === "pilot").length,2);
+  assert.ok(rows.some((r) => r.key === importantChanges(1,null,a,[]).find((e) => e.kind === "demand")?.key));
+  assert.deepEqual(visibleEvents({...card,reviewOn:null},[a,b],rows.map((r) => ({
+    eventKey:r.key,cardId:1,evidenceId:r.evidenceId,kind:r.kind,baseline:true,occurredAt:null,dueOn:null,acknowledgedAt:null,
+  })),new Set(),new Date(generatedAt)),[]);
 });

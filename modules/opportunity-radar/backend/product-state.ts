@@ -4,6 +4,7 @@ import { feedbackLabels, productWeights, riskLabels, type Evaluation, type Feedb
 import { checkAI } from "./ai.ts";
 import { Problem } from "./schema.ts";
 import { availableEvidence, type Db, type Tx } from "./store.ts";
+import { lockOpportunityMutations } from "./card-followup.ts";
 import { evidenceVersions } from "./product-engine.ts";
 import type { Dashboard } from "../types.ts";
 import type { ResearchInput } from "./local-research.ts";
@@ -44,6 +45,7 @@ export async function updateSettings(db: Db, p: Product, body: unknown, d: Dashb
   const value: Evaluation = input.evaluation ?? p.evaluation;
   // 新增也做版本检查：两个页面同时首次写入只能有一个成功。
   return db.begin(async (tx) => {
+    await lockOpportunityMutations(tx);
     await checkReferences(tx, p, d);
     const [row] =
       input.version === 0
