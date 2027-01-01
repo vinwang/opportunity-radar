@@ -293,3 +293,19 @@ test("广域整流有不同生活与实务场景原文，不要求预设任务�
   assert.equal(sourceGroup({...checked,broadIntake:false,id:1} as never),"targeted");
   assert.ok(discoveryPresets.filter(p=>p.whole).length>=5);
 });
+
+test("市场背景源仅显式获准的 RSS/JSON，独立于原生需求；同标题只作背景候选归并",async()=>{
+  const {checkedSource}=await import("../backend/worker.ts");
+  const {contextTitleKey}=await import("../backend/market-context.ts");
+  const {contextPresets}=await import("../schedule.ts");
+  const base={kind:"rss",target,name:"market context",authorized:true,marketContext:true,supplyOnly:true};
+  assert.equal(checkedSource(base,false).marketContext,true);
+  for(const invalid of [{...base,supplyOnly:false},{...base,broadIntake:true},{...base,authorized:false}]){
+    assert.throws(()=>checkedSource(invalid,false));
+  }
+  assert.equal(checkedSource({...base,marketContext:false},false).marketContext,false);
+  assert.equal(contextTitleKey("Major economic POLICY update"),contextTitleKey("Major economic policy update!"));
+  assert.equal(contextTitleKey("短讯"),null);
+  assert.ok(contextPresets.length>=6);
+  assert.ok(contextPresets.some(p=>!p.target));
+});

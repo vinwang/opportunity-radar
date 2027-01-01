@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { availableEvidence, evidenceList, sources, type Db, type Tx } from "./store.ts";
+import { availableEvidence, evidenceList, sources, type Db, type Tx, type Query } from "./store.ts";
 import { Problem } from "./schema.ts";
 import { permissionNotice, type Evidence } from "../types.ts";
 import { aiSettings } from "./ai.ts";
@@ -17,25 +17,25 @@ export const evidencePageQuery=z.strictObject({
   limit:integer(50).default(30).refine(n=>n>0),
 });
 type Input=z.infer<typeof evidencePageQuery>;
-type Feed={id:number;kind:string;approved:boolean;quarantined:boolean;state:string;archived:boolean;broadIntake:boolean;trialEndsAt:Date|null};
-async function scope(tx:Tx) {
-  const rows=await tx<Feed[]>`select id,kind,approved_at is not null as approved,quarantined,state,archived,broad_intake,trial_ends_at from radar.sources`;
+type Feed={id:number;name:string;kind:string;approved:boolean;quarantined:boolean;state:string;archived:boolean;broadIntake:boolean;marketContext:boolean;enabled:boolean;intervalHours:number;lastSuccess:Date|null;trialEndsAt:Date|null};
+export async function evidenceScope(tx:Query) {
+  const rows=await tx<Feed[]>`select id,name,kind,approved_at is not null as approved,quarantined,state,archived,broad_intake,market_context,enabled,interval_hours,last_success,trial_ends_at from radar.sources`;
   // Archiving stops collection but retains lawful history for the owner.
   const allowed=rows.filter(s=>!s.quarantined&&s.state!=="blocked"&&(!permissionNotice(s.kind as Parameters<typeof permissionNotice>[0])||s.approved));
   return {allowed,ids:allowed.map(s=>s.id),rows};
 }
-function origin(tx:Tx,ids:number[]) {
+export function visibleOrigin(tx:Tx,ids:number[]) {
   return tx`exists(select 1 from radar.origins o join radar.sources s on s.id=o.source_id
     where o.evidence_id=e.id and o.source_id=any(${ids}::int[]) and (s.kind<>'manual' or e.manual))`;
 }
 export function poolContext(db:Db,now=new Date()) {
   return db.begin("isolation level repeatable read read only",async tx=>{
-    const {ids}=await scope(tx);
-    const [count]=await tx`select count(*)::int as n from radar.evidence e where ${availableEvidence(tx)} and ${origin(tx,ids)}`;
+    const {ids}=await evidenceScope(tx);
+    const [count]=await tx`select count(*)::int as n from radar.evidence e where ${availableEvidence(tx)} and ${visibleOrigin(tx,ids)}`;
     const groups=await tx<{label:string;count:number}[]>`select group_label as label,count(*)::int as count from radar.evidence e
-      where ${availableEvidence(tx)} and ${origin(tx,ids)} and group_label is not null and group_label<>'' group by group_label order by group_label`;
+      where ${availableEvidence(tx)} and ${visibleOrigin(tx,ids)} and group_label is not null and group_label<>'' group by group_label order by group_label`;
     const cards=await tx<{id:number,title:string,evidenceIds:number[]}[]>`select c.id,c.title,coalesce(array_agg(l.evidence_id) filter(where l.evidence_id is not null),'{}') as evidence_ids
-      from radar.cards c left join radar.links l on l.card_id=c.id and exists(select 1 from radar.evidence e where e.id=l.evidence_id and ${availableEvidence(tx)} and ${origin(tx,ids)}) group by c.id order by c.id`;
+      from radar.cards c left join radar.links l on l.card_id=c.id and exists(select 1 from radar.evidence e where e.id=l.evidence_id and ${availableEvidence(tx)} and ${visibleOrigin(tx,ids)}) group by c.id order by c.id`;
     return {poolOnly:true,poolCount:count.n,poolGroups:groups,poolCards:cards,sources:await sources(tx),generatedAt:now.toISOString(),
       evidence:[],cards:[],logs:[],report:"",exportVersion:1};
   });
@@ -79,7 +79,7 @@ const matches=(x:Evidence,p:Input)=>{
 export function readEvidencePage(db:Db,input:Input,now=new Date(),version="standalone") {
   const {cursor,...p}=input;
   return db.begin("isolation level repeatable read read only",async tx=>{
-    const {allowed,ids,rows:allSources}=await scope(tx);
+    const {allowed,ids,rows:allSources}=await evidenceScope(tx);
     const filterHash=digest(p);
     const checkpoint=cursor?decodeCursor(cursor):null;
     if(checkpoint&&checkpoint.f!==filterHash)throw new Problem("筛选条件已变化，请重新从第一页读取");
@@ -119,12 +119,12 @@ export function readEvidencePage(db:Db,input:Input,now=new Date(),version="stand
         to_char(e.published_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as published from radar.evidence e
         ${search?tx`cross join lateral(select concat_ws(' ',e.title,e.body,e.platform,e.external_id,e.url,e.reason,coalesce(e.group_label,'')) ||
           case when cardinality(e.mentioned_urls)>0 then ' '||array_to_string(e.mentioned_urls,' ') else '' end as text) s`:tx``}
-        where e.id<=${upper} and e.discovered_at<=${asOf} and ${availableEvidence(tx)} and ${origin(tx,ids)}
+        where e.id<=${upper} and e.discovered_at<=${asOf} and ${availableEvidence(tx)} and ${visibleOrigin(tx,ids)}
         ${after?tx`and (e.discovered_at<${after.discovered}::text::timestamptz or
           (e.discovered_at=${after.discovered}::text::timestamptz and (
           (${after.published}::text::timestamptz is not null and (e.published_at is null or e.published_at<${after.published}::text::timestamptz)) or
           (e.published_at is not distinct from ${after.published}::text::timestamptz and e.id<${after.id}))))`:tx``}
-        ${p.source?tx`and ${origin(tx,ids.includes(p.source)?[p.source]:[])}`:tx``}
+        ${p.source?tx`and ${visibleOrigin(tx,ids.includes(p.source)?[p.source]:[])}`:tx``}
         ${p.group?tx`and e.group_label=${p.group}`:tx``}
         ${p.ids?tx`and e.id=any(${p.ids.split(",").map(Number)}::int[])`:tx``}
         ${p.period?tx`and e.published_at between ${new Date(asOf.getTime()-p.period*86400000)} and ${asOf}`:tx``}
@@ -139,7 +139,7 @@ export function readEvidencePage(db:Db,input:Input,now=new Date(),version="stand
         ${p.state==="recall"?tx`and not e.confirmed and not e.resolved and e.kind in ('related','noise')`:tx``}
         ${p.state==="demand"?tx`and exists(select 1 from radar.demand_reviews d where d.evidence_id=e.id and d.revision=e.revision and d.state='ready')`:tx``}
         ${p.state==="changed"?tx`and e.id in (select evidence_id from (select evidence_id from radar.monitor_changes order by changed_at desc,id desc limit 100) m)`:tx``}
-        ${p.state==="explore"||p.state==="intake"?tx`and ${origin(tx,p.state==="intake"?intake:broad)}`:tx``}
+        ${p.state==="explore"||p.state==="intake"?tx`and ${visibleOrigin(tx,p.state==="intake"?intake:broad)}`:tx``}
         ${p.state==="trial"?tx`and e.first_source_id=any(${trial}::int[]) and e.discovered_at>=${new Date(Math.max(0,trialEnd-48*3600000))}
           and e.discovered_at<${new Date(trialEnd)} and e.discovered_at>(select min(a.occurred_at) from radar.activity a
           where a.source_id=e.first_source_id and a.event='complete' and a.occurred_at>=${new Date(Math.max(0,trialEnd-48*3600000))} and a.occurred_at<${new Date(trialEnd)})`:tx``}
@@ -165,7 +165,7 @@ export function readEvidencePage(db:Db,input:Input,now=new Date(),version="stand
 
 export function readPoolEvidence(db:Db,id:number) {
   return db.begin("isolation level repeatable read read only",async tx=>{
-    const {ids}=await scope(tx);
+    const {ids}=await evidenceScope(tx);
     const [e]=await evidenceList(tx,[id],ids);
     if(!e)throw new Problem("证据已撤回或当前不可见，请重新筛选",404);
     await applyDemand(tx,[e],await aiSettings(db,tx),true);

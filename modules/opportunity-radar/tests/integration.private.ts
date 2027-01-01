@@ -2702,3 +2702,157 @@ test("整流授权与默认用途、状态提交通知、证据池按需全库�
   assert.equal((await get("/api/evidence/"+first.ids.get("old"))).statusCode,200);
   assert.equal((await get("/api/evidence/"+first.ids.get("later0"))).statusCode,404);
 });
+
+test("发现中心独立背景、当前原文单例、人工二例与反证、失权草稿和真实预填授权",async t=>{
+  const {db,dir,cleanup}=await isolated(t);
+  await initialize(db);
+  const {savePage,review}=await import("../backend/store.ts");
+  const {saveMarketPage}=await import("../backend/market-context.ts");
+  const {collectPage}=await import("../backend/collect.ts");
+  const {readDiscoveryOverview}=await import("../backend/discovery-center.ts");
+  const empty=await readDiscoveryOverview(db,false);
+  assert.equal(empty.raw.status,"unavailable");assert.deepEqual(empty.brief.items,[]);
+
+  const target="https://example.org/discovery.rss",contextTarget="https://example.org/market.rss";
+  const broad=await addSource(db,{name:"合成未知场景",kind:"rss",target,authorized:true,broadIntake:true},false);
+  const second=await addSource(db,{name:"第二原文来源",kind:"rss",target:"https://another.example.org/discovery.rss",authorized:true,broadIntake:true},false);
+  const contextBase={name:"合成政策背景",kind:"rss",target:contextTarget,authorized:true,marketContext:true,supplyOnly:true};
+  const context=await addSource(db,contextBase,false);
+  const syndicated=await addSource(db,{...contextBase,target:"https://another.example.org/context.rss"},false);
+  await assert.rejects(addSource(db,{...contextBase,target:"https://example.org/denied.rss",authorized:false},false),/确认/);
+  await assert.rejects(addSource(db,{...contextBase,target:"https://example.org/invalid.rss",supplyOnly:false},false),/背景/);
+  await assert.rejects(addSource(db,{...contextBase,target:"https://example.org/conflict.rss",broadIntake:true},false),/背景|整流/);
+  const stamp=new Date().toISOString();
+  const rss=`<rss><channel><item><guid>article-a</guid><title>Unfamiliar workshop workflow marker</title><link>https://example.org/a</link>
+    <pubDate>${stamp}</pubDate><author>alias-a</author><description>I have to hand-sort pottery samples every week; this takes hours.</description></item>
+    <item><guid>article-b</guid><title>Market change bulletin across workshops</title><link>https://example.org/b</link><pubDate>${stamp}</pubDate><description>Context bulletin illustrates a change.</description></item></channel></rss>`;
+  const fake=async()=>new Response(rss);
+  const sample=await collectPage({kind:"rss",target,query:"",cursor:{}},{fetcher:fake});
+  const before=await db.begin(tx=>savePage(tx,broad,"rss",[{...sample.items[0],kind:"noise",level:0}],{historical:false}));
+  const a=before.ids.get(sample.items[0].externalId)!;
+  let network=0,evidenceRuns=0;
+  const snapshots=()=>db`select (select count(*) from radar.demand_reviews) demand,(select count(*) from radar.product_research) studies,
+    (select count(*) from radar.inquiries) inquiries,(select count(*) from radar.receipts) receipts,(select count(*) from radar.receipt_attempts) attempts`;
+  const host="127.0.0.1:3078",access=randomUUID();
+  let held:Promise<void>|null=null,entered:()=>void=()=>{};
+  const app=privateApi(db,{port:3078,build:dir,access,youtube:false,workerOk:()=>true,agentReadGeneration:()=>"synthetic",
+    clients:{fetcher:async(input)=>{
+      network++;
+      if(String(input).includes("hn.algolia.com")){
+        entered();if(held)await held;
+        return Response.json({nbHits:1,hits:[{objectID:"12345",story_id:123,created_at:stamp,author:"synthetic",comment_text:"synthetic preview should not be exposed"}]});
+      }
+      return new Response(rss);
+    }}});
+  cleanup.defer(()=>app.close());
+  const post=(url:string,payload:object,authorization="")=>app.inject({method:"POST",url,payload,headers:{host,authorization,origin:"http://"+host,"x-radar":"1","content-type":"application/json"}});
+  const ui="Bearer "+(await post("/api/login",{access})).json().session;
+  const reader="Bearer "+(await post("/api/login",{access,scope:"reader"})).json().session;
+  const get=(url:string,authorization=ui)=>app.inject({method:"GET",url,headers:{host,authorization}});
+  assert.equal((await get("/api/discovery/overview","")).statusCode,401);
+  for(const path of ["overview","context","directions","brief"])assert.equal((await get("/api/discovery/"+path,reader)).statusCode,403);
+  const initial=(await get("/api/discovery/overview")).json();
+  assert.equal(initial.raw.status,"unobserved");
+  assert.equal(initial.raw.counts.total,1);
+  assert.ok(initial.brief.items.some((i:{id:number;type:string})=>i.type==="raw"&&i.id===a));
+  const rawView=(await get("/api/evidence/page?state=explore")).json();
+  assert.ok(rawView.items.some((e:{id:number;kind:string})=>e.id===a&&e.kind==="noise"));
+  // Same captured singleton would not enter the old grouped-topic index.
+  assert.ok(!(await dashboard(db,false)).topics?.some(t=>t.ids.includes(a)));
+  await db`insert into radar.source_runs(source_id,started_at,finished_at,outcome) values(${second},now(),now(),'error')`;
+  const incomplete=(await get("/api/discovery/overview")).json();
+  assert.equal(incomplete.raw.status,"incomplete");
+  assert.equal(incomplete.raw.counts.total,1);
+
+
+  const confirm=async(evidenceId:number,kind:"pain"|"counter",person:string,resolved=false)=>{
+    const [r]=await db`select revision from radar.evidence where id=${evidenceId}`;
+    await db.begin(tx=>review(tx,evidenceId,{revision:r.revision,kind,level:kind==="pain"?1:0,cost:false,
+      confirmed:true,proofFor:null,group:null,reason:resolved?"核实免费现成替代的适用性":"已核原文具体任务",person,resolved}));
+  };
+  await confirm(a,"pain","same-a");
+  const beforeContext=await db`select to_jsonb(e) as data from radar.evidence e where id=${a}`;
+  const oldJobs=await snapshots();
+  await setSource(db,context,"sync");
+  assert.equal(await runNext(db,{fetcher:async()=>{network++;return new Response(rss);}},()=>evidenceRuns++),true);
+  assert.equal(evidenceRuns,0);
+  assert.deepEqual([...(await snapshots())],[...oldJobs]);
+  assert.deepEqual([...(await db`select to_jsonb(e) as data from radar.evidence e where id=${a}`)],[...beforeContext]);
+  assert.equal((await db`select count(*)::int n from radar.market_context_items where source_id=${context}`)[0].n,2);
+  const fromContextToRaw=await db.begin(tx=>savePage(tx,broad,"rss",[sample.items[1]],{historical:false}));
+  const [original]=await db`select supply_locked from radar.evidence where id=${fromContextToRaw.ids.get(sample.items[1].externalId)!}`;
+  assert.equal(original.supplyLocked,false);
+  await db.begin(tx=>saveMarketPage(tx,syndicated,[{...sample.items[0],url:"https://another.example.org/reprint",externalId:"reprint"},{...sample.items[0],externalId:"same-canonical"}],false));
+  const contextPage=(await get("/api/discovery/context")).json();
+  const merged=contextPage.items.find((i:{title:string})=>i.title===sample.items[0].title);
+  assert.ok(merged);
+  assert.equal(merged.observations,3);assert.equal(merged.urls,2);assert.equal(merged.sourceCount,2);
+  assert.equal((await get("/api/discovery/overview")).json().context.completeSources,1);
+  const full=await dashboard(db,false);
+  assert.ok(full.sourceQuality!.periods.every(p=>p.sources.every(s=>s.sourceId!==context&&s.sourceId!==syndicated)));
+  assert.match(full.report,/市场背景覆盖（非买家证据）/);
+
+  const created=await post("/api/discovery/directions",{title:"Sensitive old anchor marker",query:"old-query-marker",evidenceId:a},ui);
+  assert.equal(created.statusCode,200,created.body);
+  const direction=created.json().id;
+  const list=async()=>{const r=await get("/api/discovery/directions");assert.equal(r.statusCode,200,r.body);return r.json().items.find((d:{id:number})=>d.id===direction);};
+  let item=await list();assert.equal(item.assessment.independentCases,1);
+  const secondItems=await db.begin(tx=>savePage(tx,second,"rss",[
+    {externalId:"second-case",threadId:"second-case",type:"post",url:"https://another.example.org/second",title:"Other actual task",text:"We label ceramics again at every weekly batch.",authorKey:"different",publishedAt:stamp},
+    {externalId:"free-alternative",threadId:"free-alternative",type:"post",url:"https://another.example.org/free",title:"Free built-in workaround",text:"A free built-in workflow can handle this.",authorKey:"other",publishedAt:stamp},
+  ],{historical:false}));
+  const b=secondItems.ids.get("second-case")!,c=secondItems.ids.get("free-alternative")!;
+  await confirm(b,"pain","same-b");
+  await confirm(c,"counter","other",true);
+  async function mutate(payload:object){
+    const r=await post("/api/discovery/directions/"+direction,{version:item.version,...payload},ui);
+    assert.equal(r.statusCode,200,r.body);item=await list();
+  }
+  await mutate({action:"link",evidenceId:b});
+  assert.equal(item.assessment.independentCases,2);
+  await mutate({action:"link",evidenceId:c});
+  assert.equal(item.assessment.freeAlternatives,1);
+  assert.equal((await db`select count(*)::int n from radar.cards`)[0].n,0);
+  const guard={id:direction,version:item.version};
+  const draft=await get("/api/discovery/directions/"+direction+"/prefill?version="+guard.version);
+  assert.equal(draft.statusCode,200,draft.body);assert.equal(draft.json().query,"old-query-marker");
+  const beforeExternal=network;
+  await db`update radar.sources set approved_at=null where id=${broad}`;
+  item=await list();assert.equal(item.title,null);assert.equal(item.query,null);assert.equal(item.evidence.length,2);assert.equal(item.needsFreshText,true);
+  assert.doesNotMatch((await get("/api/discovery/overview")).body,/Sensitive old anchor marker|old-query-marker/);
+  assert.equal((await get("/api/discovery/directions/"+direction+"/prefill?version="+guard.version)).statusCode,409);
+  const draftSource={kind:"hn",name:"Guarded precise",target:"ordinary search",directionGuard:guard};
+  assert.equal((await post("/api/sources/preview",draftSource,ui)).statusCode,409);
+  assert.equal((await post("/api/sources",draftSource,ui)).statusCode,409);
+  assert.equal(network,beforeExternal);
+  await mutate({action:"detachUnavailable"});assert.equal(item.title,null);
+  await mutate({action:"link",evidenceId:b});assert.equal(item.title,null);
+  await mutate({action:"update",title:"Fresh task hypothesis",query:"new task wording",freshText:true});
+  assert.equal(item.title,"Fresh task hypothesis");assert.equal(item.assessment.independentCases,1);
+  const afterGuard={id:direction,version:item.version};
+  const configured=await post("/api/sources",{...draftSource,target:"new task wording",directionGuard:afterGuard},ui);
+  assert.equal(configured.statusCode,200,configured.body);
+  assert.equal((await db`select enabled from radar.sources where id=${configured.json().id}`)[0].enabled,false);
+  assert.equal(network,beforeExternal);
+  // An explicitly approved request already in flight is not retried, but
+  // its result must not return after source permission was revoked.
+  let release=()=>{};
+  held=new Promise<void>(r=>{release=r;});
+  const started=new Promise<void>(r=>{entered=r;});
+  const preview=post("/api/sources/preview",{...draftSource,target:"new task wording",directionGuard:afterGuard},ui);
+  let timeout:ReturnType<typeof setTimeout>|undefined;
+  try{
+    await Promise.race([started,new Promise<never>((_r,reject)=>{timeout=setTimeout(()=>reject(new Error("guarded preview did not start")),2000);})]);
+    await db`update radar.sources set approved_at=null where id=${second}`;
+  }finally{clearTimeout(timeout);release();}
+  const stale=await preview;
+  assert.equal(stale.statusCode,409,stale.body);
+  assert.equal(stale.json().items,undefined);
+  assert.doesNotMatch(stale.body,/synthetic preview should not be exposed/);
+  assert.equal(network,beforeExternal+1);
+  await db`update radar.sources set approved_at=null where id=${context}`;
+  const remaining=(await get("/api/discovery/context")).json().items;
+  assert.ok(remaining.every((r:{references:{sourceId:number}[]})=>r.references.every(ref=>ref.sourceId!==context)));
+  const brief=await get("/api/discovery/brief");
+  assert.equal(brief.statusCode,200,brief.body);assert.doesNotMatch(brief.body,/Sensitive old anchor marker|old-query-marker/);
+});

@@ -172,6 +172,7 @@ export interface Source {
   allowPublicDns?: boolean;
   supplyOnly?: boolean;
   broadIntake?: boolean;
+  marketContext?: boolean;
   archived?: boolean;
   quarantined?: boolean;
   needsApproval?: boolean;

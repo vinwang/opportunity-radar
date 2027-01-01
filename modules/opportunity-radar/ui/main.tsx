@@ -20,6 +20,7 @@ import { Sources, SourceAdd, SourceDirectory } from "./sources.tsx";
 import { ProductDetail } from "./product-detail.tsx";
 import { saveProduct } from "./products.tsx";
 import { Today, Reports } from "./overview.tsx";
+import { DiscoveryHub } from "./discovery.tsx";
 import "./style.css";
 
 function Brand() {
@@ -80,6 +81,7 @@ function Login({ ready }: { ready: () => Promise<void> }) {
 }
 const descriptions: Record<Page, string> = {
   radar: "先挑一个值得验证的方向。点「加入机会库」确认保存，之后再跟进。",
+  discovery:"从陌生原文和市场背景发现方向，再明确选择需要验证的假设。",
   pool: "采集和导入的原文都在这里。反复出现的问题，雷达会帮你挑出来。",
   cards: "这里只放你保存的机会。到期复查或有重要新证据时，今日雷达会提醒你。",
   sources: "选择要跟踪的网站和内容。采集结果会出现在证据池。",
@@ -88,6 +90,8 @@ const descriptions: Record<Page, string> = {
 const catalogHash = "#sources/add";
 const boardViews = ["pending", "all", "excluded"];
 function selectedFilter() {
+  const found=/^#discovery\/(raw|shortlist|context(?::\d+)?)$/.exec(location.hash);
+  if(found)return found[1];
   const view = location.hash.slice("#radar/".length);
   if (location.hash.startsWith("#radar/") && boardViews.includes(view)) return view;
   const match = /^#radar\/([a-z][a-z0-9-]{1,62}(?:\/inquiry)?)$/.exec(location.hash);
@@ -95,6 +99,7 @@ function selectedFilter() {
   return location.hash === catalogHash ? "catalog" : "";
 }
 function currentPage() {
+  if(/^#discovery\/(?:raw|shortlist|context(?::\d+)?)$/.test(location.hash))return "discovery";
   if (location.hash === catalogHash) return "sources";
   const key = location.hash.slice(1);
   return Object.hasOwn(pages, key) ? (key as Page) : "radar";
@@ -113,19 +118,21 @@ function App() {
     prev = useRef<Overlay | null>(null);
   const latest=useRef<Dashboard|null>(null);
   const inFlight=useRef<Promise<void>|null>(null);
-  const mode=useRef<"pool"|"full">(page==="pool"?"pool":"full");
+  const mode=useRef<"pool"|"full">(page==="pool"||page==="discovery"?"pool":"full");
   const transition=useRef(0);
   const polling=useRef(false);
   const [working,setWorking]=useState(false);
   const [pageRefresh,setPageRefresh]=useState(0);
   const [reviewData,setReviewData]=useState<{item:Evidence;changes:PriceChange[]}|null>(null);
   const [reviewError,setReviewError]=useState("");
-  const prepare=(to:Page,query="")=>{mode.current=to==="pool"&&!query.startsWith("topic:")&&query!=="topics"?"pool":"full";transition.current++;};
+  const prepare=(to:Page,query="")=>{mode.current=to==="discovery"||to==="pool"&&!query.startsWith("topic:")&&query!=="topics"?"pool":"full";transition.current++;};
 
   function go(to: Page, query = "") {
     const hash =
       to === "sources" && query === "catalog"
         ? catalogHash
+        : to==="discovery"&&/^(?:raw|shortlist|context(?::\d+)?)$/.test(query)
+          ? "#discovery/"+query
         : to === "radar" && boardViews.includes(query)
           ? "#radar/" + query
           : to === "radar" && query.startsWith("product:")
@@ -279,7 +286,7 @@ function App() {
       </div>
     );
   if (!d) return <Login ready={load} />;
-  if (d.poolOnly && page!=="pool")return <div className="center"><Brand/><p>{err||"正在按需读取工作区…"}</p><button className="btn" onClick={()=>load(false,true,true)}>重新读取</button></div>;
+  if (d.poolOnly && page!=="pool"&&page!=="discovery")return <div className="center"><Brand/><p>{err||"正在按需读取工作区…"}</p><button className="btn" onClick={()=>load(false,true,true)}>重新读取</button></div>;
   const show = (o: Overlay | null) => {
     if(d.poolOnly&&(o?.type==="edit"||o?.type==="card")){
       const n=++transition.current;
@@ -322,6 +329,7 @@ function App() {
   const stamp = beijingDate(d.generatedAt);
   const summary = {
     radar: [Number(stamp.slice(5, 7)) + " 月 " + Number(stamp.slice(8)) + " 日", beijingWeekday(stamp)].join("，"),
+    discovery:"私有 · 今日发现与验证",
     cards: d.cards.length + " 个机会",
     pool: (d.poolCount??d.evidence.length) + " 条可见反馈",
     sources: d.sources.filter((s) => s.kind !== "manual" && !s.archived).length + " 个信源",
@@ -440,7 +448,8 @@ function App() {
                   导入
                 </button>
               )}
-              {!adding && !focus && page !== "notes" && page !== "radar" && (
+              {page==="discovery"&&<button className="btn" onClick={()=>go("sources","catalog")}>配置背景与广域来源</button>}
+              {!adding && !focus && page !== "notes" && page !== "radar" && page!=="discovery" && (
                 <button
                   className="btn primary"
                   onClick={() => show({ type: page === "sources" ? "source" : page === "pool" ? "add" : "edit" })}
@@ -486,6 +495,8 @@ function App() {
             )
           ) : page === "radar" ? (
             <Today w={w} view={filter} />
+          ) : page === "discovery" ? (
+            <DiscoveryHub w={w} initial={filter}/>
           ) : page === "cards" ? (
             <CardList w={w} initial={filter} />
           ) : page === "pool" ? (
@@ -526,7 +537,7 @@ function App() {
         ? <Review key={item.id} x={item} w={{...w,d:{...w.d,changes:reviewData!.changes}}} back={()=>open(prev.current)}/>
         : <Modal title="核对证据" close={()=>open(prev.current)}><p role={reviewError?"alert":"status"}>{reviewError||"正在读取当前可见的原文…"}</p></Modal>)}
       {overlay?.type === "source" && (
-        <SourceAdd initial={overlay.platform} template={overlay.template} targetHint={overlay.target} broadHint={overlay.broadIntake} w={w} />
+        <SourceAdd initial={overlay.platform} template={overlay.template} targetHint={overlay.target} broadHint={overlay.broadIntake} marketHint={overlay.marketContext} directionGuard={overlay.directionGuard} w={w} />
       )}
       {(overlay?.type === "import" || overlay?.type === "add") && (
         <EvidenceInput bulk={overlay.type === "import"} platform={overlay.platform} w={w} />

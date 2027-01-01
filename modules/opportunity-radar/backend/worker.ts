@@ -8,6 +8,8 @@ export { limitScope, limitUntil, rememberLimit } from "./limits.ts";
 import { recoverInquiries, runInquiry, autoInvestigate } from "./inquiry-worker.ts";
 import type { ExplorePage } from "./explore.ts";
 import { Problem, sourceSchema } from "./schema.ts";
+import { currentDirectionDraft } from "./discovery-center.ts";
+import { saveMarketPage } from "./market-context.ts";
 import { permissionNotice } from "../types.ts";
 import { recoverStudies, runStudy, queueTopStudies } from "./research-worker.ts";
 import { recoverDemand, runDemand, startDemand } from "./demand-worker.ts";
@@ -42,6 +44,7 @@ export async function readSource(s: FetchSource, opts: Collectors, beforeRequest
 type Feed = FetchSource & {
   id: number;
   supplyOnly: boolean;
+  marketContext: boolean;
   lastSuccess: Date | null;
   intervalHours: number;
   approvedAt: Date | null;
@@ -51,8 +54,11 @@ export const MAX_PAGES = 8;
 
 export function checkedSource(body: unknown, allowYoutube: boolean, allowReddit = false) {
   const s = sourceSchema.parse(body);
+  if(s.directionGuard&&(s.kind!=="hn"||s.supplyOnly||s.marketContext||s.broadIntake))throw new Problem("该方向预填仅用于可编辑的 HN 精准追踪");
   const error = validateSource(s.kind, s.target, s.query);
   if (error) throw new Problem(error);
+  if(s.marketContext&&(!["rss","json"].includes(s.kind)||!s.supplyOnly||s.broadIntake))
+    throw new Problem("市场背景仅限明确供给锁定、获准的 RSS 或 JSON，不作为需求证据");
   if (s.broadIntake && (s.kind !== "rss" || s.query || s.supplyOnly))
     throw new Problem("整流发现仅限无关键词、非供给专用的获准 RSS");
   if (s.supplyOnly && (s.kind === "explore" || s.kind === "network"))
@@ -76,12 +82,16 @@ export function checkedSource(body: unknown, allowYoutube: boolean, allowReddit 
 
 export async function addSource(db: Db | Tx, body: unknown, allowYoutube: boolean, allowReddit = false) {
   const s = checkedSource(body, allowYoutube, allowReddit);
+  const insert=async(q:Db|Tx)=>{
+    if(s.directionGuard)await currentDirectionDraft(q,s.directionGuard);
   const [row] =
-    await db`insert into radar.sources(name,kind,target,query,interval_hours,supply_only,broad_intake,allow_public_dns,approved_at)
-    values(${s.name},${s.kind},${s.target},${s.query},${s.intervalHours},${s.supplyOnly},${s.broadIntake},${s.allowPublicDns},${s.needsConsent ? new Date() : null})
+    await q`insert into radar.sources(name,kind,target,query,interval_hours,supply_only,broad_intake,market_context,allow_public_dns,approved_at)
+    values(${s.name},${s.kind},${s.target},${s.query},${s.intervalHours},${s.supplyOnly},${s.broadIntake},${s.marketContext},${s.allowPublicDns},${s.needsConsent ? new Date() : null})
     on conflict do nothing returning id`;
   if (!row) throw new Problem("此订阅已存在，请在原信源上继续", 409);
   return row.id as number;
+  };
+  return s.directionGuard&&"begin" in db?db.begin((tx)=>insert(tx)):insert(db);
 }
 
 // Existing whole-feed subscriptions need not be cloned or re-scheduled.
@@ -181,7 +191,7 @@ export function startTrial(db: Db, ids: number[]) {
     await tx`select pg_advisory_xact_lock(83491593)`;
     const [active] = await tx`select id from radar.sources where trial_ends_at>now() limit 1`;
     if (active) throw new Problem("当前有试跑正在进行，不重复启动或延长", 409);
-    const feeds = await tx`select id,kind,approved_at,interval_hours,archived,state,quarantined
+    const feeds = await tx`select id,kind,approved_at,interval_hours,archived,state,quarantined,market_context
       from radar.sources where id in ${tx(ids)} order by id for update`;
     if (
       !ids.length ||
@@ -189,6 +199,7 @@ export function startTrial(db: Db, ids: number[]) {
       feeds.some(
         (s) =>
           s.kind === "manual" ||
+          s.marketContext ||
           s.archived ||
           s.quarantined ||
           s.intervalHours ||
@@ -196,7 +207,7 @@ export function startTrial(db: Db, ids: number[]) {
           !["ok", "idle", "partial"].includes(s.state),
       )
     )
-      throw new Problem("仅接受有读取许可、未归档、未在运行的手动来源", 409);
+      throw new Problem("仅接受有读取许可、未归档、未在运行的手动需求/供给来源，市场背景另行同步", 409);
     const rows = await tx`update radar.sources set enabled=true,trial_ends_at=now()+interval '48 hours',
       next_at=now(), message='已开启 48 小时试跑，等待首次读取'
       where id in ${tx(ids)} returning trial_ends_at`;
@@ -241,7 +252,7 @@ async function releaseExpired(q: Db | Tx) {
     where state='queued' and trial_ends_at<=now()`;
 }
 
-export async function runNext(db: Db, opts: Collectors = {}) {
+export async function runNext(db: Db, opts: Collectors = {}, onEvidenceRun?:()=>void) {
   const claimed = await db.begin(async (tx) => {
     const [feed] = await tx<(Feed & { lastAttempt: Date })[]>`update radar.sources set state='running',last_attempt=now(),message='正在读取',
       last_new=0,last_changed=0,next_at=null where id=(
@@ -250,7 +261,7 @@ export async function runNext(db: Db, opts: Collectors = {}) {
       and (trial_ends_at is null or trial_ends_at>now())
       and (blocked_until is null or blocked_until<=now())
     order by (state='queued') desc,last_attempt nulls first,id for update skip locked limit 1)
-    returning id,kind,target,query,cursor,last_success,last_attempt,interval_hours,supply_only,allow_public_dns,approved_at,trial_ends_at`;
+    returning id,kind,target,query,cursor,last_success,last_attempt,interval_hours,supply_only,market_context,allow_public_dns,approved_at,trial_ends_at`;
     if (!feed) return;
     const [run] = await tx`insert into radar.source_runs(source_id,started_at)
       values(${feed.id},${feed.lastAttempt}) returning id`;
@@ -261,6 +272,7 @@ export async function runNext(db: Db, opts: Collectors = {}) {
     return false;
   }
   const { feed, runId } = claimed;
+  if(!feed.marketContext)onEvidenceRun?.();
   let requestId: number | undefined;
   let savedPages = 0;
   const period = feed.trialEndsAt ? 6 : feed.intervalHours;
@@ -313,7 +325,7 @@ export async function runNext(db: Db, opts: Collectors = {}) {
             where o.source_id=${feed.id} and o.evidence_id=e.id and e.platform=${platform}
             and e.external_id=any(${result.unavailable!}::text[])`;
         }
-        const { added, changed, revised } = await savePage(tx, feed.id, platform, result.items, {
+        const { added, changed, revised } = feed.marketContext ? await saveMarketPage(tx,feed.id,result.items,!feed.lastSuccess) : await savePage(tx, feed.id, platform, result.items, {
           historical: !feed.lastSuccess,
           supplyOnly: feed.supplyOnly,
           since: ["github", "hn"].includes(feed.kind) ? null : feed.lastSuccess,
@@ -333,7 +345,7 @@ export async function runNext(db: Db, opts: Collectors = {}) {
       });
       savedPages++;
       requestId = undefined;
-      if (changedIds.length) {
+      if (!feed.marketContext&&changedIds.length) {
         try {
           await startDemand(db, changedIds);
         } catch {
@@ -412,10 +424,7 @@ export async function work(db: Db, signal: AbortSignal, clients: Collectors, rea
         await expireYoutube(db);
         lastSweep = Date.now();
       }
-      if (await runNext(db, { ...clients, signal })) {
-        collected = true;
-        continue;
-      }
+      if (await runNext(db, { ...clients, signal },()=>{collected=true;}))continue;
       if (signal.aborted) break;
       // 每批最多六条；两批之间优先检查新采集，所有本机推理共用同一后台。
       try {

@@ -511,11 +511,11 @@ export function TaskReview({ w, task }: { w: Workspace; task: Topic }) {
   );
 }
 
-export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
+export function Pool({ w, initial = "", onDirection }: { w: Workspace; initial?: string; onDirection?:(e:Evidence)=>void }) {
   const [period, setPeriod] = useState(0);
   const [topic, choose] = useState(initial.startsWith("topic:") ? initial.slice(6) : "");
   const match = w.d.topics?.find((t) => t.title === topic);
-  const [query, setQuery] = useState(""),
+  const [query, setQuery] = useState(initial.startsWith("search:")?initial.slice(7):""),
     [kind, setKind] = useState(initial.startsWith("kind:") ? initial.slice(5) : ""),
     [source, setSource] = useState(initial.startsWith("source:") ? initial.slice(7) : ""),
     [state, setState] = useState(
@@ -554,9 +554,10 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
   },[key,cursor,retry,w.pageRefresh]);
   return (
     <>
-      {w.d.poolOnly&&<div className="line callout"><span className="grow">此页只按需读取原文。重复问题分组及综合机会推导需要完整分析。</span><button className="btn" onClick={()=>void w.refreshFull?.()}>载入重复问题</button></div>}
+      {w.d.poolOnly&&!onDirection&&<div className="line callout"><span className="grow">此页只按需读取原文。重复问题分组及综合机会推导需要完整分析。</span><button className="btn" onClick={()=>void w.refreshFull?.()}>载入重复问题</button></div>}
       <div className="line"><button className={"btn "+(state==="intake"?"primary":"")} onClick={()=>setState(state==="intake"?"":"intake")}>整流发现 · 不限关键词</button><button className={"btn "+(state==="explore"?"primary":"")} onClick={()=>setState(state==="explore"?"":"explore")}>全部广域线索</button><small>原文/候选，不是已核市场需求</small></div>
-      {!!w.d.topics?.length && (
+      {onDirection&&<p className="callout">默认展示广域原始线索，不要求属于既有行业或出现第二例，包含待核、噪声和未分组。取消广域筛选可本地查询其他已获准的证据和反例，再明确关联待验证方向。</p>}
+      {!onDirection&&!!w.d.topics?.length && (
         <details className="suggestions" open={initial === "topics" || undefined}>
           <summary>
             {match ? "切换问题" : "重复出现的问题"} · {w.d.topics.length} 组
@@ -640,7 +641,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
             </select>
             <select aria-label="筛选来源" value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="">全部来源</option>
-              {w.d.sources.map((s) => (
+              {w.d.sources.filter(s=>!s.marketContext).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                 </option>
@@ -698,7 +699,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
               清空筛选
             </button>
           )}
-          {match && ready && !next && trail.length===1 && match.ids.length === result.length ? (
+          {!onDirection&&(match && ready && !next && trail.length===1 && match.ids.length === result.length ? (
             <TopicAction w={w} task={match} />
           ) : (
             (group || match || query || source) &&
@@ -717,7 +718,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
                 用本页 {result.length} 条反馈建机会
               </button>
             )
-          )}
+          ))}
         </div>
         {match && (
           <p className="callout">
@@ -744,7 +745,11 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
         </p>
         {state==="intake"&&<p className="callout">这是用户明确选择的整站 RSS 当前窗口，未按行业、产品或行为词筛除线索。发布、热点和待核原文仍需独立确认。</p>}
         {failure?<p role="alert" className="error">{failure} <button className="btn" onClick={()=>setRetry(n=>n+1)}>重试</button> {cursor&&<button className="btn" onClick={()=>setNav({key,trail:[null]})}>重新从第一页读取</button>}</p>:!ready?<p role="status">正在读取匹配的原文…</p>:null}
-        {result.map(x=><EvidenceRow key={x.id} item={x} show={w.show}/>)}
+        {result.map(x=>onDirection?<div className="discover-raw-row" key={x.id}>
+          <EvidenceRow item={x} show={w.show}/>
+          <button className="btn" onClick={()=>onDirection(x)}>加入待验证方向</button>
+          <small>{x.historical?"历史回灌 / ":""}{x.publishedAt?prettyDate(x.publishedAt):"发布时间未知"} · 收录 {local(x.discoveredAt)} · {x.group||"未分组领域"}</small>
+        </div>:<EvidenceRow key={x.id} item={x} show={w.show}/>)}
         <div className="line">
           {trail.length>1&&<button className="btn" disabled={!ready&&!failure} onClick={()=>setNav({key,trail:trail.slice(0,-1)})}>上一页</button>}
           {next&&<button className="btn" onClick={()=>setNav({key,trail:[...trail,next]})}>继续查找 / 下一页</button>}

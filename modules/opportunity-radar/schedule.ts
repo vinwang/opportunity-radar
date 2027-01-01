@@ -33,3 +33,17 @@ export const discoveryPresets = [
   {kind:"rss",target:"https://cooking.stackexchange.com/feeds",name:"烹饪 · 最新问答",scope:"家庭、食品与日常任务",whole:true},
 ] as const;
 // Existing verified subscription example; candidate must still be previewed.
+
+// Official directories verified separately; direct links are only those
+// documented by the publisher. Availability, retention/use permission and
+// region/feed configuration still require the owner's explicit preview.
+export const contextPresets = [
+  {name:"中国 · 国家统计局最新发布",scope:"中文 · 产业与消费、宏观数据",docs:"https://www.stats.gov.cn/wzgl/rss/",target:"https://www.stats.gov.cn/sj/zxfb/rss.xml"},
+  {name:"美国 · 劳工统计局",scope:"英文 · 劳动与价格数据",docs:"https://www.bls.gov/help/hlp_rss.htm",target:"https://www.bls.gov/feed/bls_latest.rss"},
+  {name:"欧盟 · Eurostat 数据更新",scope:"英文 · 企业、经济与人口统计",docs:"https://ec.europa.eu/eurostat/web/user-guides/data-browser/api-data-access/api-detailed-guidelines/catalogue-api/rss",target:"https://ec.europa.eu/eurostat/api/dissemination/catalogue/rss/en/statistics-update.rss"},
+  {name:"台湾 · 国家发展委员会",scope:"中文 · 景气与产业政策",docs:"https://www.ndc.gov.tw/rss.aspx",target:""},
+  {name:"日本 · 经济产业省",scope:"日文 · 商业、工业与政策",docs:"https://www.meti.go.jp/rss/",target:""},
+  {name:"英国 · 政府政策与新闻",scope:"英文 · 公共政策、社会与经济",docs:"https://www.gov.uk/search/news-and-communications?order=updated-newest",target:""},
+  {name:"欧盟 · TED 采购公告",scope:"招标背景，不是订单或市场验证",docs:"https://ted.europa.eu/en/simap/rss-feed",target:""},
+  {name:"Google Trends · Trending Now",scope:"按地区选择热点 RSS；关注热度，不是需求",docs:"https://support.google.com/trends/answer/3076011",target:""},
+] as const;

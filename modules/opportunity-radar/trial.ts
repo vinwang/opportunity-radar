@@ -2,12 +2,12 @@ import type { Dashboard } from "./types.ts";
 
 // 试跑数字按当前可见的唯一证据统计，不能把各个订阅的累计条数相加。
 export function trialStats(d: Pick<Dashboard, "sources" | "evidence" | "generatedAt">) {
-  const end = Math.max(...d.sources.map((s) => Date.parse(s.trialEndsAt ?? "") || 0));
+  const end = Math.max(...d.sources.filter(s=>!s.marketContext).map((s) => Date.parse(s.trialEndsAt ?? "") || 0));
   if (!(end > 0)) return null;
   const duration = 48 * 3600_000;
   const start = end - duration;
   const now = Date.parse(d.generatedAt);
-  const feeds = d.sources.filter((s) => !s.archived && Date.parse(s.trialEndsAt ?? "") === end);
+  const feeds = d.sources.filter((s) => !s.marketContext && !s.archived && Date.parse(s.trialEndsAt ?? "") === end);
   const ids = new Set(feeds.map((s) => s.id));
   const seen = d.evidence.filter(
     (e) =>

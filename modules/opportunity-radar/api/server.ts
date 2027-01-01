@@ -18,7 +18,7 @@ import {
   rememberLimit,
   type Collectors,
 } from "../backend/worker.ts";
-import { cardSchema, inbound, importSchema, Problem, reviewSchema, sourceSchema } from "../backend/schema.ts";
+import { cardSchema, inbound, importSchema, Problem, reviewSchema, sourceSchema,directionGuardSchema } from "../backend/schema.ts";
 import { day, dashboard, importItems, review, saveCard, withdraw, type Db } from "../backend/store.ts";
 import { isTopicNotice } from "../backend/web-sources.ts";
 import { researchBrief } from "../backend/brief.ts";
@@ -34,9 +34,10 @@ import { researchInput } from "../backend/research-worker.ts";
 import { configureAI } from "../backend/ai.ts";
 import { startDemand } from "../backend/demand-worker.ts";
 import { submitInquiries } from "../backend/inquiry-worker.ts";
-import { renderReport } from "../backend/report.ts";
+import { renderReport,renderDiscoveryBrief } from "../backend/report.ts";
 import { acknowledgeOpportunity, lockOpportunityMutations } from "../backend/card-followup.ts";
 import { listAgentCards,readAgentEvidence,readAgentBrief,readAgentChanges,readDiagnostics } from "../backend/agent-read.ts";
+import { contextQuery,directionsQuery,readMarketContext,readDiscoveryOverview,readDirections,createDirection,editDirection,currentDirectionDraft } from "../backend/discovery-center.ts";
 import { evidencePageQuery, poolContext, readEvidencePage, readPoolEvidence } from "../backend/evidence-page.ts";
 import { agentPaths,diagnosticsPath,agentCardQuery,agentEvidenceQuery,agentChangesQuery,agentTrust } from "../agent-protocol.ts";
 
@@ -220,6 +221,20 @@ export function privateApi(
   });
   app.get("/api/evidence/page",async req=>readEvidencePage(db,evidencePageQuery.parse(req.query),new Date(),version("evidence")));
   app.get("/api/evidence/:id",async req=>readPoolEvidence(db,itemId(req.params)));
+  app.get("/api/discovery/overview",async(req)=>{z.strictObject({}).parse(req.query);return readDiscoveryOverview(db,config.workerOk());});
+  app.get("/api/discovery/brief",async(req,reply)=>{
+    z.strictObject({}).parse(req.query);
+    return reply.type("text/markdown; charset=utf-8").send(renderDiscoveryBrief(await readDiscoveryOverview(db,config.workerOk())));
+  });
+  app.get("/api/discovery/context",async req=>readMarketContext(db,contextQuery.parse(req.query)));
+  app.get("/api/discovery/directions",async req=>readDirections(db,directionsQuery.parse(req.query)));
+  app.post("/api/discovery/directions",async req=>createDirection(db,req.body));
+  app.post("/api/discovery/directions/:id",async req=>editDirection(db,itemId(req.params),req.body));
+  app.get("/api/discovery/directions/:id/prefill",async req=>{
+    const {version}=z.strictObject({version:z.coerce.number().int().positive()}).parse(req.query);
+    return db.begin("isolation level repeatable read read only",tx=>currentDirectionDraft(tx,{id:itemId(req.params),version}));
+  });
+
   app.post("/api/day", async (req) => {
     const input = z
       .strictObject({
@@ -248,7 +263,12 @@ export function privateApi(
   app.get("/api/report", async (req, reply) => {
     const { days } = z.object({ days: z.enum(["1", "7"]).default("1") }).parse(req.query);
     const data = await dashboard(db, config.youtube);
-    return reply.type("text/markdown; charset=utf-8").send(days === "1" ? data.report : renderReport(data, 7));
+    let report=days==="1"?data.report:renderReport(data,7);
+    if(days==="1"){
+      try{report+=renderDiscoveryBrief(await readDiscoveryOverview(db,config.workerOk()));}
+      catch{report+="\n## 发现中心今日简报\n暂未读取成功，不代表没有待核方向。\n";}
+    }
+    return reply.type("text/markdown; charset=utf-8").send(report);
   });
   app.get("/api/cards/:id/brief", async (req, reply) => {
     const id = itemId(req.params);
@@ -341,6 +361,7 @@ export function privateApi(
 
   app.post("/api/sources/preview", async (req) => {
     const s = checkedSource(req.body, config.youtube, redditConfigured);
+    if(s.directionGuard)await currentDirectionDraft(db,s.directionGuard);
     if (s.kind === "html" && !config.webParser) throw new Problem("本项目的 Scrapling 解析组件未就绪");
     const now = Date.now();
     while (previewTimes.length && previewTimes[0] < now - 60000) previewTimes.shift();
@@ -350,7 +371,14 @@ export function privateApi(
     if (blocked.length || (await limitUntil(db, s))) throw new Problem("该站正在限流，请稍后再试", 429);
     previewTimes.push(now);
     try {
-      const p = await readSource({ ...s, cursor: {} }, clients, () => reserveCredential(db, s.kind));
+      const p = await readSource({ ...s, cursor: {} }, clients, async()=>{
+        if(s.directionGuard)await currentDirectionDraft(db,s.directionGuard);
+        await reserveCredential(db,s.kind);
+      });
+      // A previously authorized request may already have left the machine.
+      // Do not return its preview if the underlying direction has since lost
+      // permission or changed; never retry or refund that actual request.
+      if(s.directionGuard)await currentDirectionDraft(db,s.directionGuard);
       const items = p.items.filter((e) => !e.withdrawn && !isTopicNotice(e));
       return {
         total: items.length,
@@ -399,13 +427,15 @@ export function privateApi(
   });
   app.post("/api/sources/:id", async (req) => {
     const id = itemId(req.params);
-    const { action, intervalHours, authorized } = z
+    const { action, intervalHours, authorized, directionGuard } = z
       .strictObject({
         action: z.enum(["pause", "sync", "configure", "archive", "restore", "reset"]),
         intervalHours: sourceSchema.shape.intervalHours.optional(),
         authorized: z.boolean().optional(),
+        directionGuard:directionGuardSchema.optional(),
       })
       .parse(req.body);
+    if(directionGuard){if(action!=="sync")throw new Problem("方向草稿仅限显式采集");await currentDirectionDraft(db,directionGuard);}
     if (action === "sync" && !config.workerOk()) throw new Problem("采集进程离线，重启后再试", 503);
     await setSource(db, id, action, intervalHours, authorized);
     return { ok: true };

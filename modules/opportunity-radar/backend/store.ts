@@ -107,6 +107,10 @@ export async function initialize(db: Db) {
     const [workspaceNotice] = await tx`select to_regprocedure('radar.notice_workspace_change()') is not null as installed`;
     if (!workspaceNotice.installed)
       await tx.unsafe(await readFile(new URL("../db/0018_workspace_notice.sql", import.meta.url), "utf8")).simple();
+    const [discoveryCenter]=await tx`select to_regclass('radar.discovery_directions') is not null as installed`;
+    if(!discoveryCenter.installed)
+      await tx.unsafe(await readFile(new URL("../db/0019_discovery_center.sql",import.meta.url),"utf8")).simple();
+
   });
 }
 
@@ -125,13 +129,15 @@ const permissionRequiredKinds=connectorKinds.filter(k=>!!permissionNotice(k));
 export async function sources(q: Query): Promise<Source[]> {
   const rows =
     await q`select s.id,s.name,s.kind,(s.approved_at is not null) as approved,s.target,s.query,s.state,s.enabled,s.last_success,s.last_attempt,s.next_at,
-    s.interval_hours,s.trial_ends_at,s.allow_public_dns,s.supply_only,s.broad_intake,s.archived,s.message,s.last_new,s.last_changed,s.checkpoint,s.blocked_until,s.quarantined,
+    s.interval_hours,s.trial_ends_at,s.allow_public_dns,s.supply_only,s.broad_intake,s.market_context,s.archived,s.message,s.last_new,s.last_changed,s.checkpoint,s.blocked_until,s.quarantined,
     (select count(*)::int from radar.activity a where a.source_id=s.id and a.event='complete'
       and a.occurred_at>=s.trial_ends_at-interval '48 hours' and a.occurred_at<s.trial_ends_at) as trial_runs,
     (select min(a.occurred_at) from radar.activity a where a.source_id=s.id and a.event='complete'
       and a.occurred_at>=s.trial_ends_at-interval '48 hours' and a.occurred_at<s.trial_ends_at) as trial_first_at,
-    (select count(*)::int from radar.origins o join radar.evidence e on e.id=o.evidence_id
-      where o.source_id=s.id and ${availableEvidence(q)} and not s.quarantined and s.state<>'blocked' and (s.kind<>all(${permissionRequiredKinds}::text[]) or s.approved_at is not null) and (s.kind<>'manual' or e.manual)) as total,
+    (case when s.market_context then (select count(*)::int from radar.market_context_items m where m.source_id=s.id and not m.withdrawn
+      and not s.quarantined and s.state<>'blocked' and s.approved_at is not null)
+    else (select count(*)::int from radar.origins o join radar.evidence e on e.id=o.evidence_id
+      where o.source_id=s.id and ${availableEvidence(q)} and not s.quarantined and s.state<>'blocked' and (s.kind<>all(${permissionRequiredKinds}::text[]) or s.approved_at is not null) and (s.kind<>'manual' or e.manual)) end) as total,
     (select count(*)::int from radar.requests r where r.source_id=s.id and created_at>=date_trunc('day',now(),'Asia/Shanghai')) requests
     from radar.sources s order by s.id`;
   return rows.map(
@@ -268,7 +274,9 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
     const activity = await q`select event,source_id,evidence_id,occurred_at from radar.activity
       where occurred_at>=${beijingMidnight(coverage[0].date)} and occurred_at<=${now}`;
     const once = new Set<string>();
+    const backgroundIds=new Set(feeds.filter(s=>s.marketContext).map(s=>s.id));
     for (const v of activity) {
+      if(v.event==="complete"&&backgroundIds.has(v.sourceId))continue;
       if (v.evidenceId && !byId.has(v.evidenceId)) continue;
       const d = days.get(day(v.occurredAt));
       const key = [d?.date, v.event, v.evidenceId ?? v.sourceId].join("/");
@@ -292,7 +300,7 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
       where day between ${coverage[0].date} and ${today} order by day desc`;
     const data = {
       coverage,
-      sourceQuality: await sourceQuality(q, feeds, evidence, cards, now),
+      sourceQuality: await sourceQuality(q, feeds.filter(s=>!s.marketContext), evidence, cards, now),
       changes,
       reviews,
       generatedAt: now.toISOString(),
