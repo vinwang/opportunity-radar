@@ -1,3 +1,21 @@
+# Opportunity Radar · 商业机会雷达
+
+[本机使用说明](docs/projects/local.md) · [计划](docs/projects/plan.md) · [验收与限制](docs/projects/acceptance.md)
+
+用 `npm run radar` 启动本机私有版，打开 [今日雷达](http://127.0.0.1:3170/#radar)。不必先挑行业：系统从公开讨论中找重复劳动，整理成可试卖的产品假设，列出替代方案、单人交付边界和放弃条件。优先核查不等于已经有人付款。
+
+**持续采集**：[信源管理](http://127.0.0.1:3170/#sources)按广域发现、精准追踪、竞品监控分组。当前电脑已启用 3 条广域来源，每 6 小时采集；其他来源按需开启。
+
+**AI 初筛**：在今日雷达展开「AI 初筛」，查看疑似痛点及原文，或分析下一批旧资料。新采集的适用资料自动分析；不需要云模型。新增方向在[待补证](http://127.0.0.1:3170/#radar/pending)查看。
+
+**2.0**：今日雷达 → 自主调查。[查看 CSV 调查报告](http://127.0.0.1:3170/#radar/import-guard/inquiry)。可在免费额度内主动查第二例、现成替代和付费去向，不自动联系或下单。
+
+广域探索包括 GitHub、Hacker News 和 Stack Exchange。可选行业与精准追踪、应用评价、授权导入及其他连接器见[信源说明](docs/projects/sources.md)。默认本机 Qwen，[OpenAI 兼容接口](docs/projects/local.md#模型选择与费用)可自填公网 HTTPS Base URL 和模型 ID，需要绑定密钥、次数上限和明确授权。没有模型仍可使用规则。不要用下方新闻站命令启动雷达。
+
+---
+
+以下保留上游新闻站的原始使用说明及致谢。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">

@@ -9,7 +9,7 @@
 //    unknown for billing and is not automatically released or sent again.
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { inBatches, sql, type Db } from "../db.ts";
+import { inBatches, sql, type Db, type Sql } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 
@@ -355,12 +355,12 @@ async function checkBudget(tx: Db, service: string, model?: string | null): Prom
  * Runs a paid request at most once per logical key and returns its raw response.
  * A caller persisting business results completes the receipt in the same transaction.
  */
-export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest?: (tx: Db) => Promise<void>): Promise<ReceiptResult> {
-  return paidAttempt(req, call, beforeRequest, 0);
+export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest?: (tx: Db) => Promise<void>, ledger = sql): Promise<ReceiptResult> {
+  return paidAttempt(req, call, beforeRequest, 0, ledger);
 }
 
 async function paidAttempt(
-  req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest: ((tx: Db) => Promise<void>) | undefined, retry: number,
+  req: ReceiptRequest, call: () => Promise<CallOutcome>, beforeRequest: ((tx: Db) => Promise<void>) | undefined, retry: number, sql: Sql,
 ): Promise<ReceiptResult> {
   const logicalKey = logicalKeyFor(req);
 
@@ -463,7 +463,7 @@ async function paidAttempt(
       await sleep(delay, undefined, { signal });
       // The feedback caller can forward on time even if admission waits behind another transaction.
       // The same deadline above prevents the waiting retry from ever dispatching after expiry.
-      const next = paidAttempt(req, call, beforeRequest, retry + 1);
+      const next = paidAttempt(req, call, beforeRequest, retry + 1, sql);
       if (!req.deadline) return next;
       const deadline = req.deadline;
       return Promise.race([next, once(deadline, "abort").then(() => { throw deadline.reason; })]);

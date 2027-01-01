@@ -1,0 +1,2 @@
+# Static parsing only; the TypeScript collector owns network policy.
+scrapling==0.5.4

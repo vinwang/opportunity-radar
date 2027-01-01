@@ -1,0 +1,267 @@
+.pd {
+  max-width: 1080px;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.pd-bar {
+  padding: 22px 0 15px;
+}
+.pd-bar .text svg {
+  transform: rotate(180deg);
+}
+.pd .text,
+.pd a {
+  min-height: 40px;
+}
+.pd .btn {
+  min-height: 44px;
+}
+.pd .pd-intro {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(275px, 1fr);
+  align-items: center;
+  gap: clamp(22px, 4vw, 54px);
+  padding: clamp(24px, 4vw, 48px);
+  background: linear-gradient(118deg, #f2f7fe, #e9f3ff);
+}
+.pd-intro .subdate,
+.pd-body h3 {
+  color: #165a9c;
+}
+.pd-intro h1 {
+  font-size: clamp(1.8rem, 3vw, 2.65rem);
+}
+.pd-promise {
+  font-size: 1.06rem;
+  line-height: 1.62;
+  margin: 12px 0;
+}
+.pd-actions {
+  margin-top: 20px;
+}
+.pd-next {
+  padding: 23px;
+  background: #ffffffd9;
+  border-radius: 20px;
+}
+.pd-next h2 {
+  font-size: 1.1rem;
+}
+.pd-next h2 + p {
+  margin-block: 9px;
+  line-height: 1.65;
+}
+.pd-next .text {
+  margin: 3px 0;
+  text-align: left;
+}
+.pd-tabs {
+  margin: 24px 0 16px;
+  scroll-margin-top: 8px;
+}
+.pd-tabs .tabs button {
+  min-height: 40px;
+  padding-inline: 20px;
+}
+.pd-tabs .tabs button:focus-visible {
+  outline-offset: -3px;
+}
+.pd .pd-body {
+  padding: clamp(20px, 3.6vw, 40px);
+}
+.pd-body .muted {
+  margin-top: 7px;
+}
+.pd-body h3 {
+  margin: 24px 0 12px;
+}
+.pd-body .facts > div {
+  grid-template-columns: 114px minmax(0, 1fr);
+  line-height: 1.65;
+}
+.pd-body .facts > div:last-child {
+  border-bottom: 0;
+}
+.pd-steps {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 6px 0 28px;
+  padding: 0;
+  gap: 8px;
+  counter-reset: pd-step;
+}
+.pd-steps li,
+.pd-task span {
+  padding: 10px 13px;
+  background: var(--soft);
+  border-radius: 12px;
+  font-size: 0.9rem;
+}
+.pd-steps li {
+  flex: 1 1 135px;
+  counter-increment: pd-step;
+}
+.pd-steps li::before {
+  content: counter(pd-step) ". ";
+  font-weight: 600;
+  color: var(--accent);
+}
+.pd-task {
+  margin: 14px 0;
+}
+.pd-entry {
+  border-top: 1px solid var(--line);
+  padding-block: 14px;
+}
+.pd-entry > p {
+  margin: 4px 0;
+}
+.pd-entry .grow {
+  flex-basis: 180px;
+}
+.pd-excerpt {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+}
+.pd-excerpt > span:not(.text) {
+  color: var(--weak);
+  font-size: 0.94rem;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.pd-excerpt:hover strong {
+  color: var(--accent);
+}
+.pd-analysis {
+  margin: 18px 0;
+  padding: 15px;
+  background: var(--soft);
+  border-radius: 16px;
+  font-size: 0.93rem;
+}
+.pd-body .form .pd-rating {
+  grid-template-columns: minmax(0, 1fr) 145px;
+  align-items: center;
+  gap: 14px;
+  border-bottom: 1px solid var(--line);
+  padding-block: 13px;
+}
+.pd-rating small {
+  display: block;
+  margin-top: 2px;
+}
+.pd-risks {
+  border: none;
+  padding: 0;
+  margin: 8px 0;
+  min-width: 0;
+}
+.pd-risks legend {
+  font-weight: 600;
+  padding: 0;
+}
+.pd-risks > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-top: 12px;
+  gap: 0 18px;
+}
+.pd-risks label {
+  min-height: 42px;
+}
+.pd-body .form footer {
+  position: static;
+}
+@media (max-width: 780px) {
+  .pd .pd-intro {
+    grid-template-columns: 1fr;
+    gap: 20px;
+    padding: 21px;
+  }
+  .pd-intro .btn {
+    font-size: 0.88rem;
+    padding-inline: 14px;
+  }
+  .pd-bar {
+    padding: 13px 0 9px;
+  }
+  .pd-next {
+    padding: 16px;
+  }
+  .pd-promise {
+    font-size: 1rem;
+  }
+  .pd-tabs .tabs {
+    width: 100%;
+  }
+  .pd-tabs .tabs button {
+    flex: 1 0 auto;
+    font-size: 0.84rem;
+    padding-inline: 4px;
+  }
+  .pd-body .facts > div {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .pd-risks > div,
+  .pd-body .form .pd-rating {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .pd-body .pd-rating select {
+    font-size: 1rem;
+  }
+  .pd-entry .line {
+    gap: 6px;
+  }
+  .pd-entry .grow {
+    flex-basis: 150px;
+  }
+  .pd-steps li {
+    flex-basis: 100%;
+  }
+}
+
+.pd-citations {
+  margin: 4px 0 22px;
+  gap: 0 20px;
+}
+.pd-track {
+  padding: 16px 18px 8px;
+  border-radius: 16px;
+  background: var(--soft);
+  margin: 16px 0;
+}
+.pd-track p {
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--weak);
+  margin: 5px 0;
+}
+
+.investigation > p,
+.investigation > details {
+  margin-block: 14px;
+}
+.investigation ul {
+  padding-left: 1.3em;
+}
+.investigation li + li {
+  margin-top: 6px;
+}
+.investigation .inquiry-controls {
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: var(--soft);
+}
+.investigation .inquiry-controls p:first-child {
+  margin-top: 0;
+}
+.investigation details .pd-entry:first-of-type {
+  margin-top: 12px;
+}
