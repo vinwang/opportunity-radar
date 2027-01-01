@@ -1,6 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { parseImport } from "../import-format.ts";
-import { checkAgain } from "../signals.ts";
 import type { Evidence, EvidenceKind, Topic } from "../types.ts";
 import { topicCard } from "../topic-routing.ts";
 import { trialStats } from "../trial.ts";
@@ -29,9 +28,10 @@ export function Review({ x, w, back }: { x: Evidence; w: Workspace; back: () => 
     [level, setLevel] = useState(Math.max(1, x.level));
   const [withdraw, ask] = useState(false),
     [error, setError] = useState("");
-  const cards = w.d.cards.filter((c) => c.evidenceIds.includes(x.id));
+  const saved=w.d.poolCards??w.d.cards;
+  const cards = saved.filter((c) => c.evidenceIds.includes(x.id));
   const [destination, pick] = useState("");
-  const available = w.d.cards.filter((c) => !c.evidenceIds.includes(x.id));
+  const available = saved.filter((c) => !c.evidenceIds.includes(x.id));
   return (
     <Modal title="核对证据" close={back}>
       <div className="line">
@@ -519,46 +519,43 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
     [kind, setKind] = useState(initial.startsWith("kind:") ? initial.slice(5) : ""),
     [source, setSource] = useState(initial.startsWith("source:") ? initial.slice(7) : ""),
     [state, setState] = useState(
-      ["pending", "fresh", "recall", "paid", "changed", "trial", "explore", "demand"].includes(initial) ? initial : "",
+      ["pending", "fresh", "recall", "paid", "changed", "trial", "explore", "intake", "demand"].includes(initial) ? initial : "",
     ),
-    [group, setGroup] = useState(initial.startsWith("group:") ? initial.slice(6) : ""),
-    [limit, more] = useState(30);
+    [group, setGroup] = useState(initial.startsWith("group:") ? initial.slice(6) : "");
   const [filters, toggleFilters] = useState(false);
   const trial = trialStats(w.d);
   const count = [state, source, kind, group, period].filter(Boolean).length;
-  const groups = new Map<string, number>();
-  w.d.evidence.forEach((e) => {
-    if (e.group) groups.set(e.group, (groups.get(e.group) ?? 0) + 1);
-  });
-  const automatic = new Set(w.d.sources.filter((s) => s.kind === "explore" || s.kind === "network").map((s) => s.id));
-  const result = w.d.evidence.filter(
-    (x) =>
-      (!match || match.ids.includes(x.id)) &&
-      (!period ||
-        (x.publishedAt &&
-          Date.parse(x.publishedAt) <= Date.parse(w.d.generatedAt) &&
-          Date.parse(x.publishedAt) >= Date.parse(w.d.generatedAt) - period * 86400000)) &&
-      (!state ||
-        (state === "demand" && (x.demand?.kind === "pain" || x.demand?.kind === "repeat")) ||
-        (state === "explore" && (x.sourceIds ?? [x.sourceId]).some((id) => automatic.has(id))) ||
-        (state === "trial" && trial?.followups.has(x.id)) ||
-        (state === "pending" && !x.confirmed) ||
-        (state === "verified" && x.confirmed) ||
-        (state === "recall" && checkAgain(x)) ||
-        (state === "paid" && x.kind === "pain" && !x.resolved && x.level >= 2) ||
-        (state === "changed" && w.d.changes?.some((y) => y.evidenceId === x.id)) ||
-        (state === "fresh" && !x.historical && prettyDate(x.discoveredAt) === prettyDate(w.d.generatedAt)) ||
-        (state === "history" && x.historical)) &&
-      (!kind || x.kind === kind) &&
-      (!source || (x.sourceIds ?? [x.sourceId]).includes(Number(source))) &&
-      (!group || x.group === group) &&
-      [x.title, x.text, x.platform, x.externalId, x.url, x.reason, x.group, ...(x.mentionedUrls ?? [])]
-        .join(" ")
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()),
-  );
+  const groups=new Map<string,number>(w.d.poolGroups?.map(g=>[g.label,g.count])??[]);
+  if(!w.d.poolGroups)w.d.evidence.forEach(e=>{if(e.group)groups.set(e.group,(groups.get(e.group)??0)+1);});
+  const params=new URLSearchParams({q:query,kind,state,source:source||"0",group,period:String(period),limit:"30"});
+  if(match)params.set("ids",match.ids.join(","));
+  const key=params.toString()+":"+(w.d.evidenceVersion??w.d.workspaceVersion);
+  const [nav,setNav]=useState<{key:string;trail:(string|null)[]}>({key:"",trail:[null]});
+  const trail=nav.key===key?nav.trail:[null];
+  const cursor=trail.at(-1)??null;
+  const [loaded,setLoaded]=useState<{key:string;cursor:string|null;items:Evidence[];nextCursor:string|null;scanned:number}|null>(null);
+  const [failure,setFailure]=useState("");
+  const [retry,setRetry]=useState(0);
+  const ready=loaded?.key===key&&loaded.cursor===cursor;
+  const result=ready?loaded.items:[];
+  const next=ready?loaded.nextCursor:null;
+  useEffect(()=>{
+    const controller=new AbortController();
+    setFailure("");
+    const timer=setTimeout(()=>{
+      // Use actual stable filter string; the version only invalidates cached pages.
+      const request=new URLSearchParams(params.toString());
+      if(cursor)request.set("cursor",cursor);
+      void api<{items:Evidence[];nextCursor:string|null;scanned:number}>("evidence/page?"+request,undefined,controller.signal)
+        .then(value=>{if(!controller.signal.aborted)setLoaded({key,cursor,...value});})
+        .catch(e=>{if(!controller.signal.aborted)setFailure((e as Error).message);});
+    },query?180:0);
+    return()=>{clearTimeout(timer);controller.abort();};
+  },[key,cursor,retry,w.pageRefresh]);
   return (
     <>
+      {w.d.poolOnly&&<div className="line callout"><span className="grow">此页只按需读取原文。重复问题分组及综合机会推导需要完整分析。</span><button className="btn" onClick={()=>void w.refreshFull?.()}>载入重复问题</button></div>}
+      <div className="line"><button className={"btn "+(state==="intake"?"primary":"")} onClick={()=>setState(state==="intake"?"":"intake")}>整流发现 · 不限关键词</button><button className={"btn "+(state==="explore"?"primary":"")} onClick={()=>setState(state==="explore"?"":"explore")}>全部广域线索</button><small>原文/候选，不是已核市场需求</small></div>
       {!!w.d.topics?.length && (
         <details className="suggestions" open={initial === "topics" || undefined}>
           <summary>
@@ -598,6 +595,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
             aria-label="搜索证据"
             placeholder="搜索原文、关键词、工单号"
             value={query}
+            maxLength={300}
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
@@ -630,6 +628,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
               <option value="">全部进度</option>
               <option value="demand">AI · 疑似痛点</option>
               <option value="explore">广域探索原文</option>
+              <option value="intake">整流发现原文</option>
               <option value="pending">待复核</option>
               <option value="verified">已确认</option>
               <option value="recall">可能漏掉</option>
@@ -676,11 +675,12 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
                   trial: "试跑复采新增",
                   demand: "AI · 疑似痛点",
                   explore: "广域探索原文",
+                  intake: "整流发现原文",
                 } as Record<string, string>
               )[state] ||
               "原始反馈"}
           </h2>
-          <small>{result.length} 条</small>
+          <small>{ready?`第 ${trail.length} 页 · ${result.length} 条`:"读取中"}</small>
           <span className="spacer" />
           {(kind || source || query || state || group || topic || period > 0) && (
             <button
@@ -698,7 +698,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
               清空筛选
             </button>
           )}
-          {match && match.ids.length === result.length ? (
+          {match && ready && !next && trail.length===1 && match.ids.length === result.length ? (
             <TopicAction w={w} task={match} />
           ) : (
             (group || match || query || source) &&
@@ -714,7 +714,7 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
                   })
                 }
               >
-                用这 {result.length} 条反馈建机会
+                用本页 {result.length} 条反馈建机会
               </button>
             )
           )}
@@ -740,18 +740,18 @@ export function Pool({ w, initial = "" }: { w: Workspace; initial?: string }) {
             ? "只列各订阅首轮结束后首次收录的资料。可能包含旧帖和日期不明的评价，不代表新增买家。"
             : state === "recall"
               ? "关键词命中，但尚无足够证据判作需求。请查看原文，不自动升级等级。"
-              : "按发现时间排序。待核标签为初判，不计入已确认买家或付款。"}
+              : "全库先筛选再分页，按发现时间排序。本页不是全库命中总数；待核标签不计入已确认买家或付款。"}
         </p>
-        {result.slice(0, limit).map((x) => (
-          <EvidenceRow key={x.id} item={x} show={w.show} />
-        ))}
-        {limit < result.length && (
-          <button className="btn more" onClick={() => more(limit + 30)}>
-            再看 30 条
-          </button>
-        )}
-        {!result.length &&
-          (state === "trial" && !trial?.followups.size ? (
+        {state==="intake"&&<p className="callout">这是用户明确选择的整站 RSS 当前窗口，未按行业、产品或行为词筛除线索。发布、热点和待核原文仍需独立确认。</p>}
+        {failure?<p role="alert" className="error">{failure} <button className="btn" onClick={()=>setRetry(n=>n+1)}>重试</button> {cursor&&<button className="btn" onClick={()=>setNav({key,trail:[null]})}>重新从第一页读取</button>}</p>:!ready?<p role="status">正在读取匹配的原文…</p>:null}
+        {result.map(x=><EvidenceRow key={x.id} item={x} show={w.show}/>)}
+        <div className="line">
+          {trail.length>1&&<button className="btn" disabled={!ready&&!failure} onClick={()=>setNav({key,trail:trail.slice(0,-1)})}>上一页</button>}
+          {next&&<button className="btn" onClick={()=>setNav({key,trail:[...trail,next]})}>继续查找 / 下一页</button>}
+        </div>
+        {ready&&!result.length&&next&&<p className="muted">本段无符合复核条件的原文，仍有后续候选可继续查找。</p>}
+        {ready&&!result.length&&!next&&!failure&&
+          (state === "trial" && !w.d.poolOnly && !query && !source && !kind && !group && !period && !topic && !trial?.followups.size ? (
             <Empty title={trial?.repeated ? "后续采集暂时没有新记录" : "尚未完成第二轮采集"}>
               首轮内容仍可在全部反馈里查看。
             </Empty>

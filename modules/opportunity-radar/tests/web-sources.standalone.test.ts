@@ -271,3 +271,25 @@ test("Discourse 只忽略尾部结构和当前永久链接都匹配的计数，�
   assert.equal(hasOldForumFooter("a".repeat(498) + "…", "a".repeat(498)), false);
   assert.equal(hasOldForumFooter("A 2 posts - 3 participants Read full topic and more", "A"), false);
 });
+
+test("广域整流有不同生活与实务场景原文，不要求预设任务词；原筛选、供给和许可不变",async()=>{
+  const {checkedSource}=await import("../backend/worker.ts");
+  const {sourceGroup,discoveryPresets}=await import("../schedule.ts");
+  const body=`<rss><channel>
+    <item><guid>a</guid><title>Wood finishing question</title><link>https://example.org/a</link><description>How do I keep this surface smooth?</description></item>
+    <item><guid>b</guid><title>Local shop inventory</title><link>https://example.org/b</link><description>We count items each week by hand.</description></item>
+    <item><guid>c</guid><title>Our product release</title><link>https://example.org/c</link><description>New version is available.</description></item>
+  </channel></rss>`;
+  const full=await read(source("rss"),body);
+  assert.equal(full.length,3);
+  assert.equal((await read(source("rss","inventory"),body)).length,1);
+  const base={kind:"rss",target,name:"合成整流",authorized:true,broadIntake:true};
+  const checked=checkedSource(base,false);
+  assert.equal(checked.broadIntake,true);
+  assert.throws(()=>checkedSource({...base,authorized:false},false),/许可|确认/);
+  assert.throws(()=>checkedSource({...base,query:"inventory"},false),/整流/);
+  assert.throws(()=>checkedSource({...base,supplyOnly:true},false),/整流/);
+  assert.equal(sourceGroup({...checked,id:1} as never),"broad");
+  assert.equal(sourceGroup({...checked,broadIntake:false,id:1} as never),"targeted");
+  assert.ok(discoveryPresets.filter(p=>p.whole).length>=5);
+});

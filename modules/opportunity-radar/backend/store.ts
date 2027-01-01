@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import { beijingDate, addDays, beijingMidnight } from "@aihot/contracts/time";
 import { dbOptions } from "../scripts/db.ts";
-import { permissionNotice } from "../types.ts";
+import { connectorKinds, permissionNotice } from "../types.ts";
 import type { Card, Dashboard, DecisionLog, Evidence, Opportunity, Source } from "../types.ts";
 import { assess, classify, releaseNotice, suggestGroup } from "./judge.ts";
 import { alias, onlyThisTask, Problem, validLink, type CardInput, type Inbound, type ReviewInput } from "./schema.ts";
@@ -100,6 +100,13 @@ export async function initialize(db: Db) {
       await tx.unsafe(await readFile(new URL("../db/0016_opportunity_events.sql", import.meta.url), "utf8")).simple();
       await initializeOpportunityBaselines(tx);
     }
+    const [broadIntake] = await tx`select exists(select 1 from pg_attribute where attrelid='radar.sources'::regclass
+      and attname='broad_intake' and not attisdropped) as installed`;
+    if (!broadIntake.installed)
+      await tx.unsafe(await readFile(new URL("../db/0017_broad_intake.sql", import.meta.url), "utf8")).simple();
+    const [workspaceNotice] = await tx`select to_regprocedure('radar.notice_workspace_change()') is not null as installed`;
+    if (!workspaceNotice.installed)
+      await tx.unsafe(await readFile(new URL("../db/0018_workspace_notice.sql", import.meta.url), "utf8")).simple();
   });
 }
 
@@ -114,16 +121,17 @@ export function availableEvidence(q: Query) {
     and substring(e.external_id from 17) = concat(':', split_part(e.url,'/',3), '-topic-',substring(e.url from '/([0-9]+)/?$')))`;
 }
 
+const permissionRequiredKinds=connectorKinds.filter(k=>!!permissionNotice(k));
 export async function sources(q: Query): Promise<Source[]> {
   const rows =
     await q`select s.id,s.name,s.kind,(s.approved_at is not null) as approved,s.target,s.query,s.state,s.enabled,s.last_success,s.last_attempt,s.next_at,
-    s.interval_hours,s.trial_ends_at,s.allow_public_dns,s.supply_only,s.archived,s.message,s.last_new,s.last_changed,s.checkpoint,s.blocked_until,s.quarantined,
+    s.interval_hours,s.trial_ends_at,s.allow_public_dns,s.supply_only,s.broad_intake,s.archived,s.message,s.last_new,s.last_changed,s.checkpoint,s.blocked_until,s.quarantined,
     (select count(*)::int from radar.activity a where a.source_id=s.id and a.event='complete'
       and a.occurred_at>=s.trial_ends_at-interval '48 hours' and a.occurred_at<s.trial_ends_at) as trial_runs,
     (select min(a.occurred_at) from radar.activity a where a.source_id=s.id and a.event='complete'
       and a.occurred_at>=s.trial_ends_at-interval '48 hours' and a.occurred_at<s.trial_ends_at) as trial_first_at,
     (select count(*)::int from radar.origins o join radar.evidence e on e.id=o.evidence_id
-      where o.source_id=s.id and ${availableEvidence(q)} and not s.quarantined and (s.kind<>'manual' or e.manual)) as total,
+      where o.source_id=s.id and ${availableEvidence(q)} and not s.quarantined and s.state<>'blocked' and (s.kind<>all(${permissionRequiredKinds}::text[]) or s.approved_at is not null) and (s.kind<>'manual' or e.manual)) as total,
     (select count(*)::int from radar.requests r where r.source_id=s.id and created_at>=date_trunc('day',now(),'Asia/Shanghai')) requests
     from radar.sources s order by s.id`;
   return rows.map(
@@ -143,7 +151,7 @@ export async function sources(q: Query): Promise<Source[]> {
 }
 
 // A blocked feed is not public evidence. Reappear only after a successful complete recheck.
-export async function evidenceList(q: Query, ids?: number[]): Promise<Evidence[]> {
+export async function evidenceList(q: Query, ids?: number[], allowedOrigins?: number[]): Promise<Evidence[]> {
   const rows =
     await q`select e.id,e.platform,e.first_source_id,e.mentioned_urls,e.external_id,e.thread_id,e.type,e.url,e.title,e.body as text,e.author_key,
     e.published_at,e.discovered_at,e.updated_at,e.seen_at,e.historical,e.withdrawn,e.resolved,e.revision,e.kind,e.level,
@@ -152,7 +160,9 @@ export async function evidenceList(q: Query, ids?: number[]): Promise<Evidence[]
     from radar.evidence e join lateral(
       select array_agg(s.id order by s.id) ids,string_agg(s.name,'、' order by s.id) name
       from radar.origins o join radar.sources s on s.id=o.source_id
-      where o.evidence_id=e.id and (s.kind='manual' and e.manual or s.kind<>'manual' and not s.quarantined)
+      where o.evidence_id=e.id and (s.kind='manual' and e.manual or s.kind<>'manual' and not s.quarantined and s.state<>'blocked'
+          and (s.kind<>all(${permissionRequiredKinds}::text[]) or s.approved_at is not null))
+        ${allowedOrigins ? q`and s.id=any(${allowedOrigins}::int[])` : q``}
     ) origin on origin.ids is not null
     where ${availableEvidence(q)} ${ids ? q`and e.id in ${ids.length ? q(ids) : q`(-1)`}` : q``}
     order by e.discovered_at desc,e.published_at desc nulls last,e.id desc`;

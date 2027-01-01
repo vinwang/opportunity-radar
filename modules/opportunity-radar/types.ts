@@ -171,6 +171,7 @@ export interface Source {
   checkpoint: boolean;
   allowPublicDns?: boolean;
   supplyOnly?: boolean;
+  broadIntake?: boolean;
   archived?: boolean;
   quarantined?: boolean;
   needsApproval?: boolean;
@@ -272,6 +273,12 @@ export type QualityPeriod = {
 };
 export type SourceQuality = { periods: QualityPeriod[] };
 export interface Dashboard {
+  workspaceVersion?: string;
+  evidenceVersion?: string;
+  poolOnly?: boolean;
+  poolCount?: number;
+  poolGroups?: { label:string; count:number }[];
+  poolCards?: Pick<Card,"id"|"title"|"evidenceIds">[];
   sourceQuality?: SourceQuality;
   business?: import("./product.ts").Business;
   reviews?: DailyReview[];

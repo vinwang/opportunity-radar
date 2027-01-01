@@ -15,8 +15,9 @@ type Review = {
   vote: DemandAnalysis | null;
 };
 
-export async function applyDemand(tx: Tx, evidence: Evidence[], ai: AISettings): Promise<Status> {
-  const rows = await tx<Review[]>`select evidence_id, revision, model, state, vote from radar.demand_reviews`;
+export async function applyDemand(tx: Tx, evidence: Evidence[], ai: AISettings, scoped = false): Promise<Status> {
+  const rows = await tx<Review[]>`select evidence_id, revision, model, state, vote from radar.demand_reviews
+    ${scoped ? tx`where evidence_id=any(${evidence.map((e)=>e.id)}::int[])` : tx``}`;
   const reviews = new Map(rows.map((r) => [r.evidenceId, r]));
   let eligible = 0,
     analyzed = 0,

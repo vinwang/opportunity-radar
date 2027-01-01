@@ -140,13 +140,14 @@ export function DemandHint({ item }: { item: Evidence }) {
 }
 
 export const sessionKey = "opportunity.session";
-export async function api<T>(path: string, body?: unknown): Promise<T> {
+export async function api<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const token = sessionStorage.getItem(sessionKey);
   const headers: Record<string, string> = { "x-radar": "1" };
   if (token) headers.authorization = "Bearer " + token;
   if (body !== undefined) headers["content-type"] = "application/json";
   const r = await fetch("/api/" + path, {
     method: body !== undefined ? "POST" : "GET",
+    signal,
     credentials: "omit",
     headers,
     redirect: "error",
@@ -173,13 +174,15 @@ export type Overlay =
       product?: { key: string; fingerprint: string; single: boolean };
     }
   | { type: "review"; id: number }
-  | { type: "add" | "import" | "source"; platform?: string; template?: number; target?: string };
+  | { type: "add" | "import" | "source"; platform?: string; template?: number; target?: string; broadIntake?: boolean };
 export type Workspace = {
   d: Dashboard;
   go: (p: Page, filter?: string) => void;
   show: (o: Overlay | null) => void;
   done: (msg: string) => Promise<void>;
   refresh: () => Promise<void>;
+  refreshFull?: () => Promise<void>;
+  pageRefresh?: number;
   toast: (msg: string) => void;
 };
 export function TopicAction({ w, task, compact = false }: { w: Workspace; task: Topic; compact?: boolean }) {

@@ -102,6 +102,7 @@ export const sourceSchema = z.strictObject({
   allowPublicDns: z.boolean().default(false),
   authorized: z.boolean().optional(),
   supplyOnly: z.boolean().default(false),
+  broadIntake: z.boolean().default(false),
   target: required(2048),
   query: str(1500).default(""),
   intervalHours: z

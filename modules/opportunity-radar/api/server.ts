@@ -9,6 +9,7 @@ import {
   checkedSource,
   readSource,
   setSource,
+  setSourcePurpose,
   scheduleGroup,
   reserveCredential,
   pauseCredential,
@@ -36,6 +37,7 @@ import { submitInquiries } from "../backend/inquiry-worker.ts";
 import { renderReport } from "../backend/report.ts";
 import { acknowledgeOpportunity, lockOpportunityMutations } from "../backend/card-followup.ts";
 import { listAgentCards,readAgentEvidence,readAgentBrief,readAgentChanges,readDiagnostics } from "../backend/agent-read.ts";
+import { evidencePageQuery, poolContext, readEvidencePage, readPoolEvidence } from "../backend/evidence-page.ts";
 import { agentPaths,diagnosticsPath,agentCardQuery,agentEvidenceQuery,agentChangesQuery,agentTrust } from "../agent-protocol.ts";
 
 const itemId = (params: unknown) =>
@@ -186,13 +188,38 @@ export function privateApi(
     z.strictObject({}).parse(req.query);
     return readDiagnostics(db,config.workerOk());
   });
-  app.get("/api/workspace", async () => ({
-    ...(await dashboard(db, config.youtube)),
-    webParser: config.webParser ?? false,
-    redditConfigured,
-    redditIssue: config.redditIssue ?? false,
-    workerOk: config.workerOk(),
-  }));
+  // A token changes only after a committed Radar mutation, listener recovery,
+  // Beijing date boundary or worker state change. Capture before reading the
+  // snapshot so a later commit cannot be swallowed by a slow dashboard read.
+  let epoch=randomBytes(12).toString("hex"), revision=0,poolRevision=0,evidenceRevision=0;
+  let stopNotice:(()=>Promise<unknown>)|undefined;
+  app.addHook("onReady",async()=>{
+    const listener=await db.listen("radar_workspace_change",lane=>{revision++;if(lane==="pool"||lane==="evidence")poolRevision++;if(lane==="evidence")evidenceRevision++;},()=>{
+      epoch=randomBytes(12).toString("hex"); revision=poolRevision=evidenceRevision=0;
+    });
+    stopNotice=listener.unlisten;
+  });
+  app.addHook("onClose",async()=>{if(stopNotice)await stopNotice();});
+  const version=(lane:"full"|"pool"|"evidence"="full")=>[epoch,lane==="full"?revision:lane==="pool"?poolRevision:evidenceRevision,day(new Date()),lane==="evidence"?0:Number(config.workerOk())].join(":");
+  const flags=()=>({webParser:config.webParser??false,redditConfigured,redditIssue:config.redditIssue??false,
+    workerOk:config.workerOk(),youtubeConfigured:config.youtube});
+  app.get("/api/workspace/status",async()=>{
+    const [row]=await db`select exists(select 1 from radar.sources where state in ('queued','running'))
+       or exists(select 1 from radar.demand_reviews where state in ('queued','running'))
+       or exists(select 1 from radar.product_research where state in ('queued','running'))
+       or exists(select 1 from radar.inquiries where state in ('queued','running')) as working`;
+    return {version:version(),poolVersion:version("pool"),evidenceVersion:version("evidence"),workerOk:config.workerOk(),working:row.working};
+  });
+  app.get("/api/workspace",async()=>{
+    const workspaceVersion=version(),evidenceVersion=version("evidence");
+    return {...await dashboard(db,config.youtube),...flags(),workspaceVersion,evidenceVersion};
+  });
+  app.get("/api/pool/context",async()=>{
+    const workspaceVersion=version("pool"),evidenceVersion=version("evidence");
+    return {...await poolContext(db),...flags(),workspaceVersion,evidenceVersion};
+  });
+  app.get("/api/evidence/page",async req=>readEvidencePage(db,evidencePageQuery.parse(req.query),new Date(),version("evidence")));
+  app.get("/api/evidence/:id",async req=>readPoolEvidence(db,itemId(req.params)));
   app.post("/api/day", async (req) => {
     const input = z
       .strictObject({
@@ -365,6 +392,10 @@ export function privateApi(
       .strictObject({ ids: z.array(z.int().positive().max(2147483647)).min(1).max(100) })
       .parse(req.body);
     return startTrial(db, ids);
+  });
+  app.post("/api/sources/:id/purpose",async req=>{
+    const {broadIntake,expected}=z.strictObject({broadIntake:z.boolean(),expected:z.boolean()}).parse(req.body);
+    return setSourcePurpose(db,itemId(req.params),broadIntake,expected);
   });
   app.post("/api/sources/:id", async (req) => {
     const id = itemId(req.params);

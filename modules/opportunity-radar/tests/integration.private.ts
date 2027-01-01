@@ -2592,3 +2592,113 @@ test("本机 Agent opt-in 私有只读会话、窄查询和诊断：跨卡与失
   assert.equal((await get("/api/diagnostics",last)).statusCode,401);
   assert.equal((await get("/api/workspace",ui)).statusCode,200);
 });
+
+test("整流授权与默认用途、状态提交通知、证据池按需全库筛选及稳定分页",async t=>{
+  const {db,dir,cleanup}=await isolated(t);
+  await initialize(db);
+  const {savePage}=await import("../backend/store.ts");
+  const base={kind:"rss",target:"https://example.org/whole.rss",name:"合成整流",authorized:true,broadIntake:true};
+  const broad=await addSource(db,base,false);
+  const precise=await addSource(db,{...base,target:"https://example.org/filtered.rss",query:"inventory",broadIntake:false},false);
+  const denied=await addSource(db,{...base,target:"https://example.org/denied.rss"},false);
+  await assert.rejects(addSource(db,{...base,broadIntake:false},false),/已存在/);
+  await assert.rejects(addSource(db,{...base,target:"https://example.org/invalid.rss",authorized:false},false),/确认/);
+  const [before]=await db`select broad_intake,enabled,interval_hours from radar.sources where id=${broad}`;
+  assert.deepEqual({...before},{broadIntake:true,enabled:false,intervalHours:0});
+  const oldWhole=await addSource(db,{...base,target:"https://example.org/existing.rss",broadIntake:false,intervalHours:24},false);
+  await db`update radar.sources set enabled=true,next_at=now()+interval '1 day' where id=${oldWhole}`;
+  const now=new Date(Date.now()-86400000).toISOString();
+  const raw=(n:string,title:string)=>({externalId:n,threadId:n,type:"post" as const,url:"https://example.org/"+n,title,text:title,publishedAt:now,authorKey:null});
+  const first=await db.begin(tx=>savePage(tx,broad,"rss",[raw("old","rare 100%_ marker"),...Array.from({length:65},(_,i)=>raw("later"+i,i===0?"ÉDITION · 店铺对账":i===1?"Kilo · 普通手工": "Different raw intake "+i))],{historical:false}));
+  await db.begin(tx=>savePage(tx,precise,"rss",[raw("old","rare 100%_ marker")],{historical:false}));
+  await db.begin(tx=>savePage(tx,denied,"rss",[raw("hidden","rare 100%_ marker hidden")],{historical:false}));
+  await db`update radar.sources set approved_at=null where id=${denied}`;
+  await db`update radar.evidence set discovered_at=now()-interval '3 days' where id=${first.ids.get("old")!}`;
+  const host="127.0.0.1:3078",access=randomUUID();
+  const app=privateApi(db,{port:3078,build:dir,access,youtube:false,workerOk:()=>true,agentReadGeneration:()=>"test"});
+  cleanup.defer(()=>app.close());
+  const login=(scope?:"reader")=>app.inject({method:"POST",url:"/api/login",headers:{host,origin:"http://"+host,"x-radar":"1","content-type":"application/json"},payload:{access,...(scope?{scope}:{})}});
+  const ui="Bearer "+(await login()).json().session,reader="Bearer "+(await login("reader")).json().session;
+  const get=(url:string,authorization=ui)=>app.inject({method:"GET",url,headers:{host,authorization}});
+  assert.equal((await get("/api/workspace/status","")).statusCode,401);
+  assert.equal((await get("/api/pool/context",reader)).statusCode,403);
+  assert.equal((await get("/api/evidence/page",reader)).statusCode,403);
+  const purpose=(id:number,authorization=ui,payload={broadIntake:true,expected:false})=>app.inject({method:"POST",url:"/api/sources/"+id+"/purpose",headers:{host,authorization,origin:"http://"+host,"x-radar":"1","content-type":"application/json"},payload});
+  const saved=(await db`select to_jsonb(s)-'broad_intake' as data from radar.sources s where id=${oldWhole}`)[0].data;
+  assert.equal((await purpose(oldWhole,reader)).statusCode,403);
+  assert.equal((await purpose(precise)).statusCode,409);
+  assert.equal((await purpose(denied)).statusCode,409);
+  assert.equal((await purpose(oldWhole)).statusCode,200);
+  assert.deepEqual((await db`select to_jsonb(s)-'broad_intake' as data from radar.sources s where id=${oldWhole}`)[0].data,saved);
+  assert.equal((await db`select broad_intake from radar.sources where id=${oldWhole}`)[0].broadIntake,true);
+  assert.equal((await purpose(oldWhole)).statusCode,409);
+  assert.equal((await purpose(oldWhole,ui,{broadIntake:false,expected:true})).statusCode,200);
+  const context=(await get("/api/pool/context")).json();
+  assert.equal(context.poolOnly,true);assert.equal(context.poolCount,66);
+  assert.deepEqual(context.evidence,[]);
+  const result=await get("/api/evidence/page?q=100%25_&state=intake&limit=1");
+  assert.equal(result.statusCode,200,result.body);
+  assert.deepEqual(result.json().items.map((x:{id:number})=>x.id),[first.ids.get("old")]);
+  for(const [term,id] of [["édition","later0"],["店铺对账","later0"],["kilo","later1"]]){
+    const unicode=await get("/api/evidence/page?q="+encodeURIComponent(term)+"&limit=2");
+    assert.equal(unicode.statusCode,200,unicode.body);
+    assert.deepEqual(unicode.json().items.map((x:{id:number})=>x.id),[first.ids.get(id)]);
+  }
+  const seen:number[]=[];
+  let cursor:null|string=null;
+  do{
+    const res=await get("/api/evidence/page?state=intake&limit=12"+(cursor?"&cursor="+encodeURIComponent(cursor):""));
+    assert.equal(res.statusCode,200,res.body);
+    const page=res.json();
+    seen.push(...page.items.map((e:{id:number})=>e.id));cursor=page.nextCursor;
+  }while(cursor);
+  assert.equal(seen.length,66);assert.equal(new Set(seen).size,66);
+  const {readEvidencePage,evidencePageQuery}=await import("../backend/evidence-page.ts");
+  // The anchor moves within a batch sharing an exact discovered_at. Keep a
+  // fixed explicit version to reproduce the interval before NOTIFY delivery.
+  const equal=await db`select id from radar.evidence where external_id in ('later2','later3','later4')`;
+  const tie=equal.map(x=>x.id as number);
+  await db`update radar.evidence set discovered_at='2026-12-01T10:00:00.123456Z',
+    published_at=case when id=${tie[0]} then '2026-11-30T00:00:00.222223Z'::timestamptz
+      when id=${tie[1]} then '2026-11-30T00:00:00.222222Z'::timestamptz else null end where id=any(${tie}::int[])`;
+  const query={ids:tie.join(","),limit:"1"};
+  const a=await readEvidencePage(db,evidencePageQuery.parse(query));
+  assert.equal(a.items[0].id,tie[0]);
+  const b=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:a.nextCursor!}));
+  assert.equal(b.items[0].id,tie[1]);
+  const c=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:b.nextCursor!}));
+  assert.equal(c.items[0].id,tie[2]);
+  await db`update radar.evidence set published_at='2026-12-01T00:00:00.444444Z' where id=${tie[1]}`;
+  await assert.rejects(readEvidencePage(db,evidencePageQuery.parse({...query,cursor:b.nextCursor!})),/排序时间已变化/);
+  await db`update radar.evidence set published_at=null,
+    discovered_at=case when id=${tie[0]} then '2026-12-01T10:00:00.123457Z'::timestamptz
+      when id=${tie[1]} then '2026-12-01T10:00:00.123456Z'::timestamptz else '2026-12-01T10:00:00.123455Z'::timestamptz end
+    where id=any(${tie}::int[])`;
+  const exact=await readEvidencePage(db,evidencePageQuery.parse(query));
+  assert.equal(exact.items[0].id,tie[0]);
+  const adjacent=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:exact.nextCursor!}));
+  assert.equal(adjacent.items[0].id,tie[1]);
+  const last=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:adjacent.nextCursor!}));
+  assert.equal(last.items[0].id,tie[2]);
+  const sample=(await get("/api/evidence/page?limit=1")).json();
+  assert.equal((await get("/api/evidence/page?limit=1&q=changed&cursor="+sample.nextCursor)).statusCode,400);
+  const status=async()=>{const r=await get("/api/workspace/status");assert.equal(r.statusCode,200,r.body);return r.json();};
+  await new Promise(r=>setTimeout(r,50));
+  const start=await status();
+  await db`update radar.sources set state='running' where id=-1`;
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal((await status()).version,start.version);
+  await db.begin(async tx=>{await tx`update radar.sources set state='running' where id=${broad}`;throw new Error("rollback");}).catch(()=>{});
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal((await status()).version,start.version);
+  await db`update radar.sources set state='running' where id=${broad}`;
+  let changed=await status();
+  for(let i=0;i<20&&changed.version===start.version;i++){await new Promise(r=>setTimeout(r,25));changed=await status();}
+  assert.notEqual(changed.version,start.version);assert.equal(changed.working,true);
+  await db`update radar.sources set quarantined=true where id=${broad}`;
+  const visible=(await get("/api/evidence/page?state=intake")).json();
+  assert.deepEqual(visible.items,[]);
+  // The shared lawful original remains accessible via precise origin only.
+  assert.equal((await get("/api/evidence/"+first.ids.get("old"))).statusCode,200);
+  assert.equal((await get("/api/evidence/"+first.ids.get("later0"))).statusCode,404);
+});

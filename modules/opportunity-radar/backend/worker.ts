@@ -53,6 +53,8 @@ export function checkedSource(body: unknown, allowYoutube: boolean, allowReddit 
   const s = sourceSchema.parse(body);
   const error = validateSource(s.kind, s.target, s.query);
   if (error) throw new Problem(error);
+  if (s.broadIntake && (s.kind !== "rss" || s.query || s.supplyOnly))
+    throw new Problem("整流发现仅限无关键词、非供给专用的获准 RSS");
   if (s.supplyOnly && (s.kind === "explore" || s.kind === "network"))
     throw new Problem("广域探索只读取任务反馈，不支持仅跟踪供给");
   if (s.kind === "youtube" && !allowYoutube) throw new Problem("未配置独立 YouTube 密钥。可以改用授权导入。");
@@ -75,11 +77,23 @@ export function checkedSource(body: unknown, allowYoutube: boolean, allowReddit 
 export async function addSource(db: Db | Tx, body: unknown, allowYoutube: boolean, allowReddit = false) {
   const s = checkedSource(body, allowYoutube, allowReddit);
   const [row] =
-    await db`insert into radar.sources(name,kind,target,query,interval_hours,supply_only,allow_public_dns,approved_at)
-    values(${s.name},${s.kind},${s.target},${s.query},${s.intervalHours},${s.supplyOnly},${s.allowPublicDns},${s.needsConsent ? new Date() : null})
+    await db`insert into radar.sources(name,kind,target,query,interval_hours,supply_only,broad_intake,allow_public_dns,approved_at)
+    values(${s.name},${s.kind},${s.target},${s.query},${s.intervalHours},${s.supplyOnly},${s.broadIntake},${s.allowPublicDns},${s.needsConsent ? new Date() : null})
     on conflict do nothing returning id`;
   if (!row) throw new Problem("此订阅已存在，请在原信源上继续", 409);
   return row.id as number;
+}
+
+// Existing whole-feed subscriptions need not be cloned or re-scheduled.
+export function setSourcePurpose(db:Db,id:number,broadIntake:boolean,expected:boolean) {
+  return db.begin(async tx=>{
+    const [s]=await tx`select kind,query,supply_only,broad_intake,archived,quarantined,approved_at,state from radar.sources where id=${id} for update`;
+    if(!s||s.kind!=="rss"||s.query||s.supplyOnly||s.archived||s.quarantined||!s.approvedAt||["blocked","running","queued"].includes(s.state))
+      throw new Problem("仅可调整当前已获准、无关键词、非供给的有效 RSS；采集结束后再操作",409);
+    if(s.broadIntake!==expected)throw new Problem("信源用途已变化，请刷新核对",409);
+    if(s.broadIntake!==broadIntake)await tx`update radar.sources set broad_intake=${broadIntake} where id=${id}`;
+    return {ok:true};
+  });
 }
 
 export async function setSource(
