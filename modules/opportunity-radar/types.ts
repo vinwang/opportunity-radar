@@ -199,7 +199,60 @@ export interface DailyReview {
   action: "verify" | "observe" | "pause";
   version: number;
 }
+export type QualityEvidence = {
+  observed: number;
+  firstCollected: number;
+  fresh: number;
+  historical: number;
+  firstTimeUnknown: number;
+  overlap: number;
+  unknownFirstSource: number;
+  undatedAssociations: number;
+  reviewed: number;
+  pain: number;
+  authors: number;
+  threads: number;
+  secondCase: number;
+  intent: number;
+  priorSpend: number;
+  pilotPaid: number;
+  counter: number;
+  reviewRate: number | null;
+  painRate: number | null;
+};
+export type QualitySource = {
+  sourceId: number;
+  trackedFrom: string | null;
+  fullWindowTracked: boolean;
+  recordedDays: number;
+  loggedRuns: number;
+  finishedRuns: number;
+  complete: number;
+  partial: number;
+  error: number;
+  blocked: number;
+  limited: number;
+  interrupted: number;
+  running: number;
+  legacyComplete: number;
+  completeRate: number | null;
+  requestReservations: number;
+  notSent: number;
+  uncertainRequests: number;
+  evidence: QualityEvidence | null;
+  suggestion: string;
+};
+export type QualityPeriod = {
+  days: 7 | 30;
+  start: string;
+  end: string;
+  sources: QualitySource[];
+  uniqueEvidence: number;
+  uniqueFirstCollected: number;
+};
+export type SourceQuality = { periods: QualityPeriod[] };
 export interface Dashboard {
+  sourceQuality?: SourceQuality;
   business?: import("./product.ts").Business;
   reviews?: DailyReview[];
   cards: Card[];

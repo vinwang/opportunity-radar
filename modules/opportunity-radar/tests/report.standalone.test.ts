@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marked } from "marked";
 import { renderReport } from "../backend/report.ts";
+import { summarizeSourceQuality } from "../backend/source-quality.ts";
 import type { Card, DecisionLog, Evidence, Source } from "../types.ts";
 
 const generatedAt = "2026-12-26T16:05:00Z";
@@ -209,4 +210,77 @@ test("按 Markdown 实际渲染检查：不接受外部文本中的图片、链�
   assert.doesNotMatch(html, /<img|<h1>篡改|href="(?:https:\/\/evil|javascript:)|file:\/\/\/|SECRET/);
   assert.equal(html.match(/<a /g)?.length, 1);
   assert.match(html, /href="https:\/\/example\.org\/page%282%29\?a=1&amp;b=2#anchor"/);
+});
+
+test("信源质量只按可见首次关联去重，本期当前已核证据不借用其他卡片付款，旧批次分母未知", () => {
+  const now = new Date(generatedAt);
+  const sources = [source, { ...source, id: 2 }, { ...source, id: 3, quarantined: true }, { ...source, id: 4 }];
+  const e = [
+    item(1, { firstSourceId: 1, sourceIds: [1, 2], authorKey: "a", text: "原问题 A 真实困难", level: 3, proofFor: card.id }),
+    item(2, { firstSourceId: 2, sourceId: 2, sourceIds: [2], authorKey: "b", text: "另一原问题 B 的困难", threadId: "B", level: 4, proofFor: card.id }),
+    item(3, { firstSourceId: 1, sourceIds: [1], authorKey: "c", kind: "counter", level: 0 }),
+    item(4, { firstSourceId: 1, sourceIds: [1], authorKey: "d", level: 3, proofFor: 999 }),
+    item(5, { firstSourceId: 3, sourceId: 3, sourceIds: [3], authorKey: "e" }),
+    item(6, { firstSourceId: null, sourceIds: [1], authorKey: null }),
+    item(7, { firstSourceId: 1, sourceIds: [1], authorKey: "f", withdrawn: true }),
+    item(8, { firstSourceId: 1, sourceIds: [1], authorKey: "g", confirmed: false }),
+    item(9, { firstSourceId: 1, sourceIds: [1], authorKey: "h", discoveredAt: "2026-12-20T15:59:59Z", historical: true }),
+    item(10, { firstSourceId: 1, sourceIds: [1], authorKey: "i", discoveredAt: "2026-12-20T16:00:00Z", historical: true }),
+  ];
+  const origins = e.flatMap((x) => x.sourceIds!.map((sourceId) => ({
+    sourceId, evidenceId: x.id, firstSeenAt: sourceId === 2 && x.id === 1 ? now : null,
+  })));
+  origins.push(origins[0]); // Duplicate join must not double count one origin.
+  const result = summarizeSourceQuality(sources, e, [{ ...card, evidenceIds: [1, 2, 3, 4] }], origins, [
+    { sourceId: 1, startedAt: now, finishedAt: now, outcome: "complete" },
+    { sourceId: 1, startedAt: now, finishedAt: now, outcome: "partial" },
+    { sourceId: 1, startedAt: now, finishedAt: null, outcome: null },
+  ], [{ sourceId: 1, first: now }], [
+    { sourceId: 2, day: "2026-12-27", count: 2 },
+  ], [
+    { sourceId: 1, day: "2026-12-27", outcome: "ok", count: 2 },
+    { sourceId: 1, day: "2026-12-27", outcome: "not_sent", count: 1 },
+  ], now);
+  const [week, month] = result.periods;
+  const [a, b, hidden, noData] = week.sources;
+  assert.equal(a.completeRate, .5);
+  assert.equal(a.finishedRuns, 2);
+  assert.equal(a.running, 1);
+  assert.equal(a.fullWindowTracked, false);
+  assert.equal(a.requestReservations, 3);
+  assert.equal(a.notSent, 1);
+  assert.equal(b.completeRate, null);
+  assert.equal(b.legacyComplete, 2);
+  assert.equal(hidden.evidence, null);
+  assert.equal(noData.completeRate, null);
+  assert.equal(noData.evidence?.reviewRate, null);
+  assert.equal(a.evidence?.observed, 5);
+  assert.equal(a.evidence?.undatedAssociations, 1);
+  assert.equal(a.evidence?.historical, 1);
+  assert.equal(a.evidence?.priorSpend, 1);
+  assert.equal(a.evidence?.pilotPaid, 0);
+  assert.equal(a.evidence?.counter, 1);
+  assert.equal(a.evidence?.secondCase, 1); // #4 is confirmed on another card only.
+  assert.equal(b.evidence?.overlap, 1);
+  assert.equal(b.evidence?.pilotPaid, 1);
+  assert.equal(week.uniqueEvidence, 6);
+  assert.equal(month.uniqueEvidence, 7);
+});
+
+test("相同人工身份跨平台不变成第二人，完全重复的原文不构造第二例；未知或未来原文日期不算历史回灌", () => {
+  const asOf = new Date(generatedAt);
+  const evidence = [
+    item(1, { firstSourceId: 1, sourceIds: [1], authorKey: "same-manual-alias", text: "第一个痛点", historical: true, publishedAt: null }),
+    item(2, { firstSourceId: 1, sourceIds: [1], authorKey: "same-manual-alias", platform: "hn", threadId: "B", text: "第二个痛点", historical: true, publishedAt: "2027-01-01T00:00:00Z" }),
+    item(3, { firstSourceId: 1, sourceIds: [1], authorKey: "other", threadId: "C", text: "第一个痛点" }),
+  ];
+  const origins = evidence.map((e) => ({ sourceId: 1, evidenceId: e.id, firstSeenAt: asOf }));
+  const result = summarizeSourceQuality([source], evidence, [
+    { ...card, evidenceIds: [1, 2] }, { ...card, id: 2, evidenceIds: [1, 3] },
+  ], origins, [], [], [], [], asOf).periods[0].sources[0].evidence!;
+  assert.equal(result.authors, 2);
+  assert.equal(result.secondCase, 0);
+  assert.equal(result.historical, 0);
+  assert.equal(result.firstTimeUnknown, 2);
+  assert.equal(result.fresh, 1);
 });

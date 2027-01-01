@@ -50,6 +50,7 @@ export function renderReport(
     | "changes"
     | "topics"
     | "coverage"
+    | "sourceQuality"
     | "reviews"
     | "business"
   >,
@@ -238,6 +239,16 @@ export function renderReport(
     lines.push(
       `- ${plain(s.name)}：${state}；上次成功 ${s.lastSuccess ? beijing(Date.parse(s.lastSuccess)) : "无"}；请求预留 ${s.requests}/${s.requestLimit}`,
     );
+  }
+
+  const quality = data.sourceQuality?.periods.find((p) => p.days === 7);
+  if (quality) {
+    const tracked = quality.sources.filter((s) => s.loggedRuns > 0).length;
+    const completed = quality.sources.reduce((n, s) => n + s.complete, 0);
+    const finished = quality.sources.reduce((n, s) => n + s.finishedRuns, 0);
+    lines.push("", "近 7 天信源质量（私有）：",
+      `新日志已结束批次完整 ${completed}/${finished}${finished ? "" : "（未知）"}，${tracked}/${quality.sources.length} 个来源有新批次记录。旧总批次与失败率未知；未覆盖不代表需求少。`,
+      `本期已知日期的首关联证据跨源去重 ${quality.uniqueEvidence} 条，可归属首收录 ${quality.uniqueFirstCollected} 条（含回灌）；关联不代表新增买家。逐来源已核证据、重叠与请求预留见信源质量页。`);
   }
 
   const changes = (data.changes ?? []).filter((v) => within(v.changedAt) && evidence.has(v.evidenceId)).slice(0, 5);

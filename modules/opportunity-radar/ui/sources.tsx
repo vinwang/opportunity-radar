@@ -1249,6 +1249,74 @@ function SourceGroup({ w, group, feeds, id }: { w: Workspace; group: Group; feed
   );
 }
 
+function qualityRate(numerator: number, denominator: number, rate: number | null) {
+  return rate == null ? `${numerator}/${denominator} · 未知` : `${numerator}/${denominator} · ${(rate * 100).toFixed(1)}%`;
+}
+
+function SourceQualityView({ w }: { w: Workspace }) {
+  const [days, setDays] = useState<7 | 30>(7);
+  const p = w.d.sourceQuality?.periods.find((x) => x.days === days);
+  if (!p) return <Empty title="暂无信源质量记录">升级后才记录完整批次结局；历史失败情况未知。</Empty>;
+  const feeds = new Map(w.d.sources.map((s) => [s.id, s]));
+  return (
+    <section className="panel quality-panel">
+      <div className="line quality-title">
+        <h2>信源质量 · 只读复盘</h2>
+        <Segment active={String(days)} items={{ 7: "近 7 天", 30: "近 30 天" }} onChange={(v) => setDays(v === "30" ? 30 : 7)} />
+      </div>
+      <p className="tip">北京时间 {local(p.start)} 至 {local(p.end)}（含今天至当前时刻）。来源范围和建议不自动改变采集周期。</p>
+      <div className="line quality-summary">
+        <div><b>{p.uniqueEvidence}</b><small>本期已知日期的关联证据（跨源按库内证据 ID 去重）</small></div>
+        <div><b>{p.uniqueFirstCollected}</b><small>其中可归属首收录（含历史回灌）</small></div>
+      </div>
+      <p className="tip">批次率只用新日志中的已结束批次；旧成功活动仅有下限，历史失败和原定采集次数未知。请求是预留次数，不是已发请求或费用。证据按该订阅当前关联建立时间，旧关联日期未知；当前修订的人工确认不等于历史时点的评价。跨源重叠不能相加当作独立买家。</p>
+      {p.sources.length ? (
+        <div className="quality-table-wrap">
+          <table className="quality-table">
+            <thead><tr><th scope="col">信源</th><th scope="col">实际采集批次</th><th scope="col">请求预留</th><th scope="col">本期关联证据</th><th scope="col">人工核实与价值</th><th scope="col">复盘建议</th></tr></thead>
+            <tbody>{p.sources.map((s) => {
+              const f = feeds.get(s.sourceId);
+              const e = s.evidence;
+              if (!f) return null;
+              return (
+                <tr key={s.sourceId}>
+                  <th scope="row">{f.name}<small>{f.archived ? "已归档" : f.quarantined ? "已隔离" : f.needsApproval ? "待授权" : stateLabel(f)}</small></th>
+                  <td>
+                    <strong>{qualityRate(s.complete, s.finishedRuns, s.completeRate)} 完整</strong>
+                    <small>已记录 {s.loggedRuns} 批 · {s.recordedDays}/{days} 天有观察</small>
+                    <small>部分 {s.partial} · 失败 {s.error} · 受阻 {s.blocked} · 限额 {s.limited} · 中断 {s.interrupted} · 在途 {s.running}</small>
+                    <small>{s.fullWindowTracked ? "批次日志始于窗口前（不代表连续覆盖）" : "历史总批次未知"}{s.trackedFrom ? " · 起记 " + local(s.trackedFrom) : ""}</small>
+                    <small>旧成功活动 {s.legacyComplete}（非总批次）</small>
+                  </td>
+                  <td>
+                    <strong>{s.requestReservations} 次记录</strong>
+                    <small>确认未发 {s.notSent} · 保留/中断 {s.uncertainRequests}</small>
+                    <small>实发及费用未核</small>
+                  </td>
+                  <td>{e ? <>
+                    <strong>{e.observed} 条去重关联</strong>
+                    <small>首收录 {e.firstCollected}：净新 {e.fresh} · 回灌 {e.historical} · 原文时间待核 {e.firstTimeUnknown}</small>
+                    <small>其他首收录重叠 {e.overlap} · 首收录归属未知 {e.unknownFirstSource}</small>
+                    <small>旧关联时间未知 {e.undatedAssociations}（不纳入本期）</small>
+                  </> : "权限不足 · 未纳入"}</td>
+                  <td>{e ? <>
+                    <strong>当前已确认（本期关联） {qualityRate(e.reviewed, e.observed, e.reviewRate)}</strong>
+                    <small>已确认可区分痛点 {qualityRate(e.pain, e.reviewed, e.painRate)} · {e.authors} 个作者标识 / {e.threads} 个讨论</small>
+                    <small>同一已保存卡片有不同标识/讨论的第二例候选 {e.secondCase}/{e.pain}{e.pain ? " 条" : " · 未知"}</small>
+                    <small>愿付/询价 E2 {e.intent} · 自述已有支出 E3 {e.priorSpend} · 本方案试点付款 E4 {e.pilotPaid} · 已核反例 {e.counter}{e.reviewed ? "" : "（未人工确认）"}</small>
+                  </> : "未知"}</td>
+                  <td>{s.suggestion}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        </div>
+      ) : <Empty title="还没有可采集信源">手工导入不计作采集覆盖。</Empty>}
+      <p className="tip">E2 只是付款意愿；E3 是同任务实际支出自述，E4 是本方案付款，经人工核实并绑定原机会才计入。第二例候选要求同卡片的不同作者标识、讨论、链接和正文；可来自既有已核证据，跨平台是不是同一个人仍未知。未核标签、成本和人工时间不推算。</p>
+    </section>
+  );
+}
+
 export function Sources({ w, initial }: { w: Workspace; initial: string }) {
   const trial = trialStats(w.d);
   const id = initial.startsWith("id:") ? Number(initial.slice(3)) : 0;
@@ -1269,7 +1337,7 @@ export function Sources({ w, initial }: { w: Workspace; initial: string }) {
       <div className="line section-title">
         <Segment
           active={mode}
-          items={{ active: "我的信源", archive: "已归档" }}
+          items={{ active: "我的信源", archive: "已归档", quality: "信源质量" }}
           onChange={(v) => {
             set(v);
             toggle(false);
@@ -1282,6 +1350,7 @@ export function Sources({ w, initial }: { w: Workspace; initial: string }) {
           </button>
         )}
       </div>
+      {mode === "quality" ? <SourceQualityView w={w} /> : <>
       {mode === "active" && trial && !trial.ended && (
         <section className="trial-panel panel">
           <div>
@@ -1348,6 +1417,7 @@ export function Sources({ w, initial }: { w: Workspace; initial: string }) {
           48 小时试跑已结束 · 查看复采记录 <Icon name="right" size={14} />
         </button>
       )}
+      </>}
     </>
   );
 }

@@ -21,6 +21,10 @@
 
 **登录自启**：这台 Mac 已安装用户级登录项 `~/Library/LaunchAgents/local.opportunity-radar.plist`。登录后由 launchd 启动 3170；程序异常退出时按系统策略重新启动。无需常开浏览器，不能在关机时运行。运行 `npm run radar -- status` 检查，`npm run radar -- stop` 正常停止，`npm run radar` 重新启动。永久关闭登录自启时先停止，再执行 `npm run radar -- login-off`。重新安装用 `npm run radar -- login-on`（先停止；仅支持具有 PostgreSQL 17 的 macOS，当前配置使用 Apple Silicon Homebrew 路径）。迁移目录或移除当前 Node 版本前先移除登录项。移除登录项不删除数据库，不等于暂停订阅。
 
+## 信源质量与离线需求判断
+
+在「信源管理 → 信源质量」切换 7/30 天，按实际记录的采集批次、请求预留、首次关联与人工核实证据复查来源；历史失败率和没有记录的费用不可推算。[固定需求评估、口径与操作](quality.md)。`npm run radar:eval-demand` 不访问模型或数据库；默认只是合成挑战集，供人工提供真实标签与明确实际输出后离线对照。
+
 ## 模型选择与费用
 
 在[今日雷达](http://127.0.0.1:3170/#radar)点 **AI 设置 · 本机**。默认 Qwen 免费离线推理，网络采集及自主调查仍会访问公开网站。仅看设置不产生费用。不要在聊天、网页表单、命令行参数里填密钥。

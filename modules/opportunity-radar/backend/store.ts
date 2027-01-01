@@ -16,6 +16,7 @@ import { renderReport } from "./report.ts";
 import { aiSettings, aiAvailable, researchModel } from "./ai.ts";
 import { applyDemand } from "./demand-worker.ts";
 import { attachInquiries } from "./inquiry-view.ts";
+import { sourceQuality } from "./source-quality.ts";
 
 export type Tx = postgres.TransactionSql;
 export type Db = postgres.Sql;
@@ -79,6 +80,13 @@ export async function initialize(db: Db) {
       and attname='base_url' and not attisdropped) as installed`;
     if (!compatible.installed)
       await tx.unsafe(await readFile(new URL("../db/0012_compatible.sql", import.meta.url), "utf8")).simple();
+    const [runs] = await tx`select to_regclass('radar.source_runs') is not null as installed`;
+    if (!runs.installed)
+      await tx.unsafe(await readFile(new URL("../db/0013_source_runs.sql", import.meta.url), "utf8")).simple();
+    const [originSeen] = await tx`select exists(select 1 from pg_attribute where attrelid='radar.origins'::regclass
+      and attname='first_seen_at' and not attisdropped) as installed`;
+    if (!originSeen.installed)
+      await tx.unsafe(await readFile(new URL("../db/0014_origin_seen.sql", import.meta.url), "utf8")).simple();
   });
 }
 
@@ -258,6 +266,7 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
       where day between ${coverage[0].date} and ${today} order by day desc`;
     const data = {
       coverage,
+      sourceQuality: await sourceQuality(q, feeds, evidence, cards, now),
       changes,
       reviews,
       generatedAt: now.toISOString(),
@@ -415,7 +424,7 @@ export async function savePage(
     ids.set(raw.externalId, itemId);
     if (raw.detach) await tx`delete from radar.origins where source_id=${sourceId} and evidence_id=${itemId}`;
     else
-      await tx`insert into radar.origins (source_id,evidence_id) values(${sourceId},${itemId}) on conflict do nothing`;
+      await tx`insert into radar.origins (source_id,evidence_id,first_seen_at) values(${sourceId},${itemId},now()) on conflict do nothing`;
   }
   return { added, changed, ids, revised };
 }

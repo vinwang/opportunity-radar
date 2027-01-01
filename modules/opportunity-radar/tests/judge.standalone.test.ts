@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { evaluateDemand, evaluationInputs } from "../backend/demand-evaluation.ts";
 import { assess, classify, suggestGroup } from "../backend/judge.ts";
 import type { Evidence, Opportunity } from "../types.ts";
 
@@ -289,4 +291,40 @@ test("发布帖需要标题标签和发布证据，不把带疑问的用户反�
     "pain",
   );
   assert.equal(classify("", "Plugin details are missing after I upgraded.").kind, "pain");
+});
+
+test("冻结需求挑战集：同批比较原规则和显式提供的 AI 票；缺失、未标注、隐私门槛不算 AI 阴性", () => {
+  const data = JSON.parse(readFileSync(new URL("../evaluation/demand-v1.json", import.meta.url), "utf8"));
+  const inputs = evaluationInputs(data);
+  const baseline = evaluateDemand(data);
+  assert.equal(baseline.labels, "synthetic");
+  assert.equal(baseline.rule.n, data.cases.filter((c: { label: boolean | null }) => c.label != null).length);
+  assert.equal(baseline.ai, null);
+  assert.equal(baseline.aiCoverage.ready, 0);
+  assert.ok(inputs.ineligible.includes("en-gate-25"));
+  const selected = inputs.inputs.find((r) => r.id === "en-repeat-01")!;
+  const negative = inputs.inputs.find((r) => r.id === "en-negative-12")!;
+  const failed = inputs.inputs.find((r) => r.id === "zh-repeat-03")!;
+  const predictions = {
+    datasetHash: inputs.datasetHash, modelVersion: "fixture-only", provenance: "synthetic",
+    outputs: [
+      { id: selected.id, inputHash: selected.inputHash, state: "ready", vote: { kind: "repeat", action: "verify", object: null } },
+      { id: negative.id, inputHash: negative.inputHash, state: "ready", vote: { kind: "other", action: "other", object: null } },
+      { id: failed.id, inputHash: failed.inputHash, state: "failed" },
+    ],
+  };
+  const result = evaluateDemand(data, predictions);
+  assert.equal(result.ai?.ruleMatched.n, 2);
+  assert.equal(result.ai?.aiMatched.n, 2);
+  assert.equal(result.ai?.aiMatched.tp, 1);
+  assert.equal(result.ai?.aiMatched.tn, 1);
+  assert.equal(result.ai?.provenance, "synthetic");
+  assert.equal(result.aiCoverage.failed, 1);
+  assert.equal(result.aiCoverage.ready, 2);
+  assert.equal(result.aiCoverage.missing, inputs.inputs.length - 3);
+  assert.throws(() => evaluateDemand(data, { ...predictions, datasetHash: "0".repeat(64) }), /冻结样本集/);
+  assert.throws(() => evaluateDemand(data, { ...predictions, outputs: [...predictions.outputs, predictions.outputs[0]] }), /不匹配/);
+  assert.throws(() => evaluateDemand(data, { ...predictions, outputs: [{ ...predictions.outputs[0], inputHash: "wrong" }] }), /不匹配/);
+  assert.throws(() => evaluateDemand(data, { ...predictions, outputs: [{ ...predictions.outputs[0], vote: { kind: "pain", action: "verify", object: 200 } }] }));
+  assert.throws(() => evaluationInputs({ ...data, provenance: "human" }), /出处和冻结修订标识/);
 });

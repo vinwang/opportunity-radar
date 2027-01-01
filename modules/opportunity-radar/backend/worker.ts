@@ -228,19 +228,27 @@ async function releaseExpired(q: Db | Tx) {
 }
 
 export async function runNext(db: Db, opts: Collectors = {}) {
-  const [feed] = await db<Feed[]>`update radar.sources set state='running',last_attempt=now(),message='正在读取',
+  const claimed = await db.begin(async (tx) => {
+    const [feed] = await tx<(Feed & { lastAttempt: Date })[]>`update radar.sources set state='running',last_attempt=now(),message='正在读取',
       last_new=0,last_changed=0,next_at=null where id=(
     select id from radar.sources where not archived and enabled and kind<>'manual' and (state='queued' or
       (state not in ('running','blocked') and (interval_hours>0 or trial_ends_at>now()) and next_at<=now()))
       and (trial_ends_at is null or trial_ends_at>now())
       and (blocked_until is null or blocked_until<=now())
     order by (state='queued') desc,last_attempt nulls first,id for update skip locked limit 1)
-    returning id,kind,target,query,cursor,last_success,interval_hours,supply_only,allow_public_dns,approved_at,trial_ends_at`;
-  if (!feed) {
+    returning id,kind,target,query,cursor,last_success,last_attempt,interval_hours,supply_only,allow_public_dns,approved_at,trial_ends_at`;
+    if (!feed) return;
+    const [run] = await tx`insert into radar.source_runs(source_id,started_at)
+      values(${feed.id},${feed.lastAttempt}) returning id`;
+    return { feed, runId: run.id as string };
+  });
+  if (!claimed) {
     await releaseExpired(db);
     return false;
   }
+  const { feed, runId } = claimed;
   let requestId: number | undefined;
+  let savedPages = 0;
   const period = feed.trialEndsAt ? 6 : feed.intervalHours;
   const next = (retryAt?: string) => {
     if (!period) return null;
@@ -297,6 +305,8 @@ export async function runNext(db: Db, opts: Collectors = {}) {
           since: ["github", "hn"].includes(feed.kind) ? null : feed.lastSuccess,
         });
         if (done) await tx`insert into radar.activity(event,source_id) values('complete',${feed.id})`;
+        if (end) await tx`update radar.source_runs set outcome=${done ? "complete" : "partial"},finished_at=greatest(now(),started_at)
+          where id=${runId} and outcome is null`;
         if (requestId) await tx`update radar.requests set outcome='ok' where id=${requestId}`;
         await tx`update radar.sources set cursor=${tx.json(result.cursor as postgres.JSONValue)},
           checkpoint=${!finished},last_new=last_new+${added},last_changed=last_changed+${changed},
@@ -307,6 +317,7 @@ export async function runNext(db: Db, opts: Collectors = {}) {
           where id=${feed.id}`;
         return revised;
       });
+      savedPages++;
       requestId = undefined;
       if (changedIds.length) {
         try {
@@ -335,6 +346,9 @@ export async function runNext(db: Db, opts: Collectors = {}) {
           : "partial";
     await db.begin(async (tx) => {
       if (requestId) await tx`update radar.requests set outcome=${error.kind} where id=${requestId}`;
+      const outcome = denied ? "blocked" : error.kind === "rate" ? "limited" : opts.signal?.aborted ? "interrupted"
+        : savedPages > 0 ? "partial" : "error";
+      await tx`update radar.source_runs set outcome=${outcome},finished_at=greatest(now(),started_at) where id=${runId} and outcome is null`;
       await tx`update radar.sources set state=${state},message=${error.message},checkpoint=true,
         enabled=enabled and not ${denied || state === "error"},quarantined=quarantined or ${denied},
         blocked_until=${error.retryAt ?? null},next_at=${denied || state === "error" ? null : next(error.retryAt)} where id=${feed.id}`;
@@ -351,6 +365,7 @@ export async function recover(db: Db) {
   await db.begin(async (tx) => {
     await releaseExpired(tx);
     await tx`update radar.requests set outcome='interrupted' where outcome='reserved'`;
+    await tx`update radar.source_runs set outcome='interrupted',finished_at=greatest(now(),started_at) where outcome is null`;
     await tx`update radar.sources set state='partial',checkpoint=true,message='上次中断，可从已保存页继续',
       next_at=case when trial_ends_at > now() then now() when interval_hours>0 then now()+interval_hours*interval '1 hour' end where state='running'`;
   });

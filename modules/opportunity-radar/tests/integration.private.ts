@@ -96,6 +96,13 @@ test("upgrading an existing private library preserves progress, reviews and link
     (select count(*)::int from radar.activity where event='complete' and source_id=s.id and occurred_at=s.last_success) as events
     from radar.sources s where id=${source.id}`;
   assert.deepEqual({ ...migrated }, { supplyOnly: false, allowPublicDns: false, approvedAt: null, events: 1 });
+  const [origin] = await db`select first_seen_at from radar.origins where source_id=${source.id}`;
+  assert.equal(origin.firstSeenAt, null);
+  assert.equal((await db`select id from radar.source_runs`).length, 0);
+  const quality = (await dashboard(db, false)).sourceQuality!.periods[0].sources.find((s) => s.sourceId === source.id)!;
+  assert.equal(quality.legacyComplete, 1);
+  assert.equal(quality.completeRate, null);
+  assert.equal(quality.evidence?.undatedAssociations, 1);
 });
 
 test("48-hour manual source trial · isolated schedule, expiry, recovery and API request limits", async (t) => {
@@ -171,12 +178,24 @@ test("48-hour manual source trial · isolated schedule, expiry, recovery and API
     assert.equal(entry.firstSourceId, id);
     assert.equal(first.trialRuns, 1);
     assert.equal(first.total, 1);
+    const quality = (await dashboard(db, false)).sourceQuality!.periods[0].sources.find((s) => s.sourceId === id)!;
+    assert.equal(quality.complete, 1);
+    assert.equal(quality.finishedRuns, 1);
+    assert.equal(quality.legacyComplete, 0);
+    assert.equal(quality.evidence?.firstCollected, 1);
+    assert.equal(quality.evidence?.historical, 1);
+    assert.equal(quality.requestReservations, 1);
     within(first.nextAt, 6);
     assert.equal(await runNext(db, work), false);
     assert.equal(sends, 1);
     await db`update radar.sources set state='running',next_at=null where id=${id}`;
+    await db`insert into radar.source_runs(source_id,started_at) values(${id},now())`;
     await db`insert into radar.requests(source_id) values (${id})`;
     await recover(db);
+    const interruptedQuality = (await dashboard(db, false)).sourceQuality!.periods[0].sources.find((s) => s.sourceId === id)!;
+    assert.equal(interruptedQuality.interrupted, 1);
+    assert.equal(interruptedQuality.completeRate, .5);
+    assert.equal(interruptedQuality.uncertainRequests, 1);
     const resumed = await current(id);
     assert.equal(resumed.trialEndsAt, endsAt);
     assert.ok(resumed.checkpoint && resumed.state === "partial");
