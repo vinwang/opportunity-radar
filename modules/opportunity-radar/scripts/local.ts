@@ -25,6 +25,8 @@ import { xInbox } from "../backend/x-feed.ts";
 import { inbound, cardFields } from "../backend/schema.ts";
 import { isScraplingReady } from "../backend/web-sources.ts";
 import { privateApi } from "../api/server.ts";
+import { agentReadGeneration,privateControlDiagnostics } from "./private-read-client.ts";
+import { readDiagnostics } from "../backend/agent-read.ts";
 
 process.umask(0o077);
 // Private entrypoint: never inherit the news site's database, model or third-party credentials.
@@ -142,6 +144,7 @@ async function serve() {
   let workerReady = false,
     closing = false;
   let status = "启动中";
+  let diagnostic:(()=>Promise<unknown>)|undefined;
   let stop: () => void = () => {};
   const stopped = new Promise<void>((resolve) => {
     stop = resolve;
@@ -150,9 +153,14 @@ async function serve() {
     s.setTimeout(45000, () => s.destroy());
     s.on("error", () => {});
     s.once("data", (buf) => {
-      if (buf.toString() === "stop") {
+      const command=buf.toString();
+      if (command === "stop") {
         s.end("停止中");
         stop();
+      } else if(command==="diagnostic"){
+        const unknown=()=>s.end(JSON.stringify({state:"unknown",workerOnline:null,lastCompleteAt:null}));
+        if(!diagnostic) unknown();
+        else void diagnostic().then((data)=>s.end(JSON.stringify(data)),unknown);
       } else s.end(status);
     });
   });
@@ -165,6 +173,7 @@ async function serve() {
     try {
       await initialize(db);
       await seedPrivate(db);
+      diagnostic=()=>readDiagnostics(db,workerReady);
       if (!existsSync(accessFile))
         writeFileSync(accessFile, randomBytes(18).toString("hex") + "\n", { flag: "wx", mode: 0o600 });
       const inbox = join(dir, "x-inbox");
@@ -179,6 +188,7 @@ async function serve() {
         youtube: !!clients.youtubeKey,
         webParser: isScraplingReady(),
         workerOk: () => workerReady,
+        agentReadGeneration: () => agentReadGeneration(dir),
       });
       await api.listen({ host: "127.0.0.1", port });
       const worker = fork(file, ["worker"], { env: childEnv, stdio: ["ignore", "ignore", "inherit", "ipc"] });
@@ -208,6 +218,7 @@ async function serve() {
       });
       await stopped;
       closing = true;
+      diagnostic=undefined;
       status = "停止中";
       await api.close();
       if (worker.connected) worker.disconnect();
@@ -261,6 +272,16 @@ async function launchAgent(install: boolean) {
 }
 
 async function main() {
+  if(cli==="status"&&process.argv[3]==="--diagnostic") {
+    if(process.argv.length!==4) throw new Error("使用 status --diagnostic");
+    try {
+      console.log(JSON.stringify(await privateControlDiagnostics(dir),null,2));
+    } catch {
+      console.log(JSON.stringify({state:"unknown",workerOnline:null,lastCompleteAt:null,
+        note:"本机诊断暂不可用，服务可能未运行；没有启动服务或新建文件。"},null,2));
+    }
+    return;
+  }
   ensureDir();
   if (cli === "worker" && process.send) return runWorker();
   if (cli === "serve" || cli === "supervised") return serve();

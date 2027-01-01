@@ -1,5 +1,5 @@
 import { beijingDate } from "@aihot/contracts/time";
-import type { Dashboard, Evidence } from "../types.ts";
+import type { Dashboard, Evidence, Source } from "../types.ts";
 import { assess } from "./judge.ts";
 import { Problem, validLink } from "./schema.ts";
 
@@ -21,7 +21,7 @@ function field(value: string) {
   return line ? "`" + line + "`" : "待查";
 }
 
-function safeReference(e: Evidence) {
+export function safeReference(e: Evidence) {
   if (!validLink(e.url) || /[\s<>\[\]\\]/.test(e.url)) return false;
   const u = new URL(e.url);
   // 不输出账号页、签名链接和含个人标识的查询参数。
@@ -50,11 +50,11 @@ function reference(e: Evidence) {
   return `- [证据 ${e.id}](${href}) · ${date} · ${role} · ${mark}${e.historical ? " · 回灌" : ""}`;
 }
 
-export function researchBrief(data: Dashboard, cardId: number): string {
+export function researchBrief(data: Pick<Dashboard,"cards"|"evidence"|"generatedAt"> & { sources: Pick<Source,"id"|"quarantined"|"archived"|"state"|"needsApproval">[] }, cardId: number): string {
   const card = data.cards.find((c) => c.id === cardId);
   if (!card) throw new Problem("未找到机会卡", 404);
 
-  const visible = new Set(data.sources.filter((s) => !s.quarantined && !s.archived && s.state !== "blocked").map((s) => s.id));
+  const visible = new Set(data.sources.filter((s) => !s.quarantined && !s.archived && !s.needsApproval && s.state !== "blocked").map((s) => s.id));
   const ids = new Set(card.evidenceIds);
   const linked = data.evidence.filter(
     (e) =>

@@ -21,6 +21,10 @@
 
 **登录自启**：这台 Mac 已安装用户级登录项 `~/Library/LaunchAgents/local.opportunity-radar.plist`。登录后由 launchd 启动 3170；程序异常退出时按系统策略重新启动。无需常开浏览器，不能在关机时运行。运行 `npm run radar -- status` 检查，`npm run radar -- stop` 正常停止，`npm run radar` 重新启动。永久关闭登录自启时先停止，再执行 `npm run radar -- login-off`。重新安装用 `npm run radar -- login-on`（先停止；仅支持具有 PostgreSQL 17 的 macOS，当前配置使用 Apple Silicon Homebrew 路径）。迁移目录或移除当前 Node 版本前先移除登录项。移除登录项不删除数据库，不等于暂停订阅。
 
+## 私有 Agent 只读入口与诊断
+
+`npm run radar -- status --diagnostic` 从既有私有控制套接字读取当前聚合状态，不自动启动。Agent stdio MCP 默认关闭，需本人显式配置启用文件和可信客户端，不对外监听或修改原新闻 MCP。[完整使用与安全边界](private-agent.md)。
+
 ## 信源质量与离线需求判断
 
 在「机会库 → 机会详情 → 需求样本对照」切换最近/此前完整 7 或 30 天；今天单列，覆盖不齐、历史回灌或标签不足不算增长。机会事件时间线保留实际决策与启用后的核实/关联变化，「今日雷达 → 重要变化」可确认已读，不对外发送、不自动调整决策。

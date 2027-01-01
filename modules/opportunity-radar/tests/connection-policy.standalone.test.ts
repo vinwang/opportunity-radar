@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync,rmSync,writeFileSync,chmodSync,unlinkSync,linkSync,symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { agentMarker,agentReadGeneration,privateReader } from "../scripts/private-read-client.ts";
 import { checkedAddresses } from "../backend/collect-dns.ts";
 import { fetchPublicText, validatePublicUrl } from "../backend/collect-net.ts";
 import { checkedSource, limitScope } from "../backend/worker.ts";
@@ -73,4 +77,28 @@ test("公开来源不转发凭据或跟随跳转；验证墙不能误判空列�
       }),
     );
   }
+});
+
+test("本机 Agent marker 需当前用户私有普通文件；权限或重建变化拒绝旧读取进程",async(t)=>{
+  const dir=mkdtempSync(join(tmpdir(),"radar-marker-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const marker=join(dir,agentMarker);
+  assert.equal(agentReadGeneration(dir),null);
+  writeFileSync(marker,"true\n",{mode:0o600});
+  const generation=agentReadGeneration(dir);
+  assert.ok(generation);
+  const reader=privateReader(dir);
+  chmodSync(marker,0o644);
+  assert.equal(agentReadGeneration(dir),null);
+  chmodSync(marker,0o600);
+  assert.notEqual(agentReadGeneration(dir),generation);
+  await assert.rejects(reader.cards({})); // old generation cannot even reach a socket
+  unlinkSync(marker);
+  const other=join(dir,"other");
+  writeFileSync(other,"true\n",{mode:0o600});
+  linkSync(other,marker);
+  assert.equal(agentReadGeneration(dir),null);
+  unlinkSync(marker);
+  symlinkSync(other,marker);
+  assert.equal(agentReadGeneration(dir),null);
 });

@@ -35,6 +35,8 @@ import { startDemand } from "../backend/demand-worker.ts";
 import { submitInquiries } from "../backend/inquiry-worker.ts";
 import { renderReport } from "../backend/report.ts";
 import { acknowledgeOpportunity, lockOpportunityMutations } from "../backend/card-followup.ts";
+import { listAgentCards,readAgentEvidence,readAgentBrief,readAgentChanges,readDiagnostics } from "../backend/agent-read.ts";
+import { agentPaths,diagnosticsPath,agentCardQuery,agentEvidenceQuery,agentChangesQuery,agentTrust } from "../agent-protocol.ts";
 
 const itemId = (params: unknown) =>
   z.object({ id: z.coerce.number().int().positive().max(2147483647) }).parse(params).id;
@@ -52,6 +54,7 @@ export function privateApi(
     redditIssue?: boolean;
     webParser?: boolean;
     workerOk: () => boolean;
+    agentReadGeneration?: () => string | null;
   },
 ) {
   if (config.access.length < 20) throw new Error("本机访问口令未配置");
@@ -60,9 +63,22 @@ export function privateApi(
   const app = Fastify({ logger: false, bodyLimit: 1_048_576, requestTimeout: 12000, trustProxy: false });
   const hosts = new Set([`127.0.0.1:${config.port}`, `localhost:${config.port}`]);
   const sessions = new Map<string, number>();
+  // Opt-in readers have no workspace or mutation capability and cannot evict
+  // normal interactive sessions. Revocation is checked on every reader GET.
+  const readers = new Map<string, number>();
+  const agentRoutes = new Set<string>(agentPaths);
+  const readRoutes = new Set<string>([...agentPaths, diagnosticsPath]);
+  let readerGeneration:string|null=null;
+  const readerRequests=new WeakMap<object,string>();
+  const agentEnabled = () => {
+    const generation=config.agentReadGeneration?.()??null;
+    if(generation!==readerGeneration) readers.clear();
+    readerGeneration=generation;
+    return generation!==null;
+  };
   // Host cookies also go to other ports on localhost. Keep a per-tab, origin-scoped bearer instead.
   const session = (header = "") => header.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? "";
-  let attempts: number[] = [];
+  let attempts: number[] = [], readerAttempts:number[]=[];
   const restricted = new Set(["/api/login", "/api/health"]);
   app.addHook("onRequest", async (req, reply) => {
     const host = req.headers.host ?? "";
@@ -89,8 +105,28 @@ export function privateApi(
     // Only public routes explicitly declared below skip authentication. Never use the raw URL as the boundary.
     const route = req.routeOptions.url ?? "";
     if (["/", "/assets/:file", "/mark.svg"].includes(route) || restricted.has(route)) return;
-    if ((sessions.get(session(req.headers.authorization)) ?? 0) <= Date.now())
+    const supplied = session(req.headers.authorization);
+    if (readers.has(supplied)) {
+      if (!agentEnabled() || req.method !== "GET" || !readRoutes.has(route))
+        throw new Problem("此只读会话无权访问该入口",403);
+      if ((readers.get(supplied)??0) <= Date.now()) throw new Problem("只读会话已失效",401);
+      readerRequests.set(req,readerGeneration!);
+      return;
+    }
+    if ((sessions.get(supplied) ?? 0) <= Date.now())
       throw new Problem("请先登录本机雷达", 401);
+    if (agentRoutes.has(route)) {
+      if (!agentEnabled()) throw new Problem("未启用本机 Agent 只读入口",403);
+      readerRequests.set(req,readerGeneration!);
+    }
+  });
+  app.addHook("onSend",async(req,reply,payload)=>{
+    const generation=readerRequests.get(req);
+    if(generation!==undefined&&(!agentEnabled()||readerGeneration!==generation)){
+      reply.code(403).type("application/json");
+      return JSON.stringify({error:"本机 Agent 只读授权已变化"});
+    }
+    return payload;
   });
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, _req, reply) => {
     if (err instanceof Problem) return reply.code(err.status).send({ error: err.message });
@@ -112,25 +148,43 @@ export function privateApi(
     return { ok: config.workerOk(), service: "opportunity-radar" };
   });
   app.post("/api/login", async (req) => {
+    const { access, scope } = z.strictObject({ access: z.string().max(256), scope:z.literal("reader").optional() }).parse(req.body);
+    if (scope==="reader" && !agentEnabled()) throw new Problem("未启用本机 Agent 只读入口",403);
     attempts = attempts.filter((t) => t > Date.now() - 60000);
-    if (attempts.length >= 8) throw new Problem("尝试次数过多，请一分钟后再试", 429);
-    const { access } = z.strictObject({ access: z.string().max(256) }).parse(req.body);
+    readerAttempts = readerAttempts.filter((t)=>t>Date.now()-60000);
+    const failures=scope==="reader"?readerAttempts:attempts;
+    if (failures.length >= (scope==="reader"?4:8)) throw new Problem("尝试次数过多，请一分钟后再试", 429);
     const submitted = Buffer.from(access.trim()),
       expected = Buffer.from(config.access);
     if (expected.length !== submitted.length || !timingSafeEqual(submitted, expected)) {
-      attempts.push(Date.now());
+      failures.push(Date.now());
       throw new Problem("登录码不正确，请使用本机登录码文件", 401);
     }
-    attempts = [];
-    for (const [id, end] of sessions) if (end <= Date.now()) sessions.delete(id);
-    if (sessions.size >= 24) sessions.delete(sessions.keys().next().value!);
+    if(scope==="reader")readerAttempts=[];else attempts=[];
+    const pool = scope==="reader" ? readers : sessions;
+    const capacity = scope==="reader" ? 8 : 24;
+    const seconds = scope==="reader" ? 3600 : lifetime;
+    for (const [id,end] of pool) if (end <= Date.now()) pool.delete(id);
+    if (pool.size >= capacity) pool.delete(pool.keys().next().value!);
     const id = randomBytes(32).toString("hex");
-    sessions.set(id, Date.now() + lifetime * 1000);
+    pool.set(id, Date.now() + seconds * 1000);
+    if(scope==="reader")readerRequests.set(req,readerGeneration!);
     return { ok: true, session: id };
   });
   app.post("/api/logout", async (req) => {
     sessions.delete(session(req.headers.authorization));
     return { ok: true };
+  });
+  app.get("/api/agent/cards", async (req) => ({...await listAgentCards(db,agentCardQuery.parse(req.query)),trust:agentTrust}));
+  app.get("/api/agent/cards/:id/evidence",async(req)=>({...await readAgentEvidence(db,itemId(req.params),agentEvidenceQuery.parse(req.query)),trust:agentTrust}));
+  app.get("/api/agent/cards/:id/brief",async(req)=>{
+    z.strictObject({}).parse(req.query);
+    return {...await readAgentBrief(db,itemId(req.params)),trust:agentTrust};
+  });
+  app.get("/api/agent/cards/:id/changes",async(req)=>({...await readAgentChanges(db,itemId(req.params),agentChangesQuery.parse(req.query)),trust:agentTrust}));
+  app.get(diagnosticsPath,async(req)=>{
+    z.strictObject({}).parse(req.query);
+    return readDiagnostics(db,config.workerOk());
   });
   app.get("/api/workspace", async () => ({
     ...(await dashboard(db, config.youtube)),

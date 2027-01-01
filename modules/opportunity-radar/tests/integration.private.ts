@@ -2481,3 +2481,114 @@ test("私有机会变化：实际确认、批量新关联、原卡证据升级�
   await get(); await get();
   assert.deepEqual([...(await db`select event_key from radar.opportunity_events order by event_key`)], [...persisted]);
 });
+
+test("本机 Agent opt-in 私有只读会话、窄查询和诊断：跨卡与失权、私密/敏感、无写与独立登录边界",async(t)=>{
+  const {db,dir,cleanup}=await isolated(t);
+  await initialize(db);
+  const {savePage,saveCard,review}=await import("../backend/store.ts");
+  const feed=await addSource(db,{name:"合成公开反馈",kind:"hn",target:"fixture"},false);
+  const denied=await addSource(db,{name:"合成待授权",kind:"rss",target:"https://example.org/feed",authorized:true},false);
+  const stamp=new Date().toISOString();
+  const raw=(id:string,url:string,body:string,person:string)=>({externalId:id,threadId:id,type:"comment" as const,
+    url,title:"合成样本",text:body,authorKey:person,publishedAt:stamp});
+  const batch=await db.begin((tx)=>savePage(tx,feed,"hn",[
+    raw("a","https://news.ycombinator.com/item?id=123","I manually reconcile invoices every Friday and have to check unmatched entries.","private-alias-a"),
+    raw("b","https://news.ycombinator.com/item?id=124","I already paid for this alternative and it works.","private-alias-b"),
+    raw("c","https://example.org/report?x=synthetic-secret","I manually verify every delivery.","private-alias-c"),
+    raw("d","https://example.org/account/settings","My order export fails repeatedly.","private-alias-d"),
+    raw("e","https://example.org/0123456789abcdef1234567890abcdef","I have to fix the reports each week.","private-alias-e"),
+    raw("f","https://news.ycombinator.com/item?id=125","I encountered private token=abc in the report.","private-alias-f"),
+  ],{historical:false}));
+  const invisible=await db.begin((tx)=>savePage(tx,denied,"rss",[raw("hidden","https://example.org/not-shown","I have to reconcile invoices.","private-alias-hidden")],{historical:false}));
+  await db`update radar.sources set approved_at=null where id=${denied}`;
+  const access=randomUUID(),host="127.0.0.1:3078";
+  let generation:string|null=null;
+  const app=privateApi(db,{port:3078,build:dir,access,youtube:false,workerOk:()=>false,agentReadGeneration:()=>generation});
+  cleanup.defer(()=>app.close());
+  const post=(url:string,payload:object,authorization="",origin="http://"+host)=>app.inject({
+    method:"POST",url,payload,headers:{host,authorization,origin,"x-radar":"1","content-type":"application/json"}});
+  const get=(url:string,authorization="",origin?:string)=>app.inject({method:"GET",url,headers:{host,authorization,...(origin?{origin}:{})}});
+  const sign=async(reader=false)=>{
+    const res=await post("/api/login",{access,...(reader?{scope:"reader"}:{})});
+    assert.equal(res.statusCode,200,res.body);
+    return "Bearer "+res.json().session;
+  };
+  const ui=await sign();
+  assert.equal((await post("/api/login",{access,scope:"reader"})).statusCode,403);
+  assert.equal((await get("/api/agent/cards",ui)).statusCode,403);
+  const inserted=await post("/api/evidence",{...raw("manual","https://news.ycombinator.com/item?id=126","原始私有手工笔记：登录码:1234","private-alias-manual"),platform:"hn"},ui);
+  assert.equal(inserted.statusCode,200,inserted.body);
+  const manual=inserted.json().id as number;
+  const fields={title:"token=abc",buyer:"登录码:1234",problem:"每周对账",alternative:"手工",gap:"重复核对",channel:"公开社区",
+    nextStep:"核对一次",stopRule:"已有方案则停止",decision:"watch" as const,rationale:"不允许复制的私有原始日志",reviewOn:null,ratings:{}};
+  const other=await db.begin((tx)=>saveCard(tx,{...fields,title:"其他卡",evidenceIds:[batch.ids.get("b")!]}));
+  const cardId=await db.begin((tx)=>saveCard(tx,{...fields,evidenceIds:[...batch.ids.values(),...invisible.ids.values(),manual]}));
+  const verify=async(id:number,level:1|4,proofFor:number|null)=>{
+    const [row]=await db`select revision from radar.evidence where id=${id}`;
+    await db.begin((tx)=>review(tx,id,{revision:row.revision,kind:"pain",level,cost:level===4,
+      reason:"实际离线人工复核",confirmed:true,proofFor,group:null,resolved:false}));
+  };
+  await verify(batch.ids.get("a")!,1,null);
+  await verify(batch.ids.get("b")!,4,other);
+  generation="epoch1";
+  const reader=await sign(true);
+  assert.equal((await get("/api/workspace",reader)).statusCode,403);
+  assert.equal((await post("/api/logout",{},reader)).statusCode,403);
+  assert.equal((await post("/api/cards",{...fields,evidenceIds:[]},reader)).statusCode,403);
+  assert.equal((await post("/api/demand",{action:"start"},reader)).statusCode,403);
+  assert.equal((await get("/api/agent/cards",reader,"https://outside.example.org")).statusCode,403);
+  assert.equal((await get("/api/agent/cards?limit=999",reader)).statusCode,400);
+  assert.equal((await get("/api/agent/cards?url=https://example.org",reader)).statusCode,400);
+  assert.equal((await get("/api/agent/cards")).statusCode,401);
+  const before=await db`select event_key,acknowledged_at from radar.opportunity_events order by event_key`;
+  const first=await get("/api/agent/cards?limit=1",reader);
+  assert.equal(first.statusCode,200,first.body);
+  const next=first.json().nextAfter;
+  const page=(await get("/api/agent/cards?afterId="+next+"&limit=1",reader)).json();
+  assert.equal(page.items[0].id,cardId);
+  assert.equal(page.items[0].title,null);
+  assert.equal(page.items[0].assessment.highestLevel,1);
+  let after=0;
+  const refs=[];
+  for(let p=0;p<10;p++){
+    const res=await get(`/api/agent/cards/${cardId}/evidence?limit=1&afterId=${after}`,reader);
+    assert.equal(res.statusCode,200,res.body);
+    const value=res.json();
+    refs.push(...value.items);
+    if(value.nextAfter==null)break;
+    after=value.nextAfter;
+  }
+  assert.ok(refs.some((r)=>r.id===batch.ids.get("a")&&r.excerpt));
+  assert.ok(refs.some((r)=>r.id===manual&&r.excerpt===null));
+  assert.ok(refs.some((r)=>r.id===batch.ids.get("f")&&r.excerpt===null));
+  assert.ok(!refs.some((r)=>["b","c","d","e"].some((id)=>r.id===batch.ids.get(id))||r.id===invisible.ids.get("hidden")));
+  assert.doesNotMatch(JSON.stringify(refs),/synthetic-secret|private-alias|原始私有手工笔记|token=abc|登录码:1234|authorKey/);
+  const brief=await get("/api/agent/cards/"+cardId+"/brief",reader);
+  assert.equal(brief.statusCode,200,brief.body);
+  assert.doesNotMatch(brief.body,/token=abc|登录码:1234|不允许复制的私有原始日志|private-alias|实际离线人工复核/);
+  assert.match(brief.body,/最高 E1/);
+  const events=await get("/api/agent/cards/"+cardId+"/changes",reader);
+  assert.equal(events.statusCode,200,events.body);
+  assert.ok(events.json().items.some((r:{kind:string})=>r.kind==="demand"));
+  assert.doesNotMatch(events.body,/eventKey|acknowledgedAt/);
+  const diag=await get("/api/diagnostics",reader);
+  assert.equal(diag.statusCode,200,diag.body);
+  assert.equal(diag.json().workerOnline,false);
+  assert.equal(diag.json().demand.exactEligibleUnprocessed,null);
+  assert.equal(diag.json().model.remoteOnline,null);
+  assert.equal(diag.json().model.supplierCharge,null);
+  assert.doesNotMatch(diag.body,/baseUrl|keyBaseUrl|private-alias|synthetic-secret/);
+  assert.deepEqual([...(await db`select event_key,acknowledged_at from radar.opportunity_events order by event_key`)],[...before]);
+  assert.equal((await get("/api/mcp",reader)).statusCode,403);
+  generation=null;
+  assert.equal((await get("/api/agent/cards",reader)).statusCode,403);
+  generation="epoch2";
+  assert.equal((await get("/api/agent/cards",reader)).statusCode,401);
+  const newer=await sign(true);
+  generation="epoch3";
+  assert.equal((await get("/api/agent/cards",newer)).statusCode,401);
+  const last=await sign(true);
+  for(let i=0;i<9;i++)await sign(true);
+  assert.equal((await get("/api/diagnostics",last)).statusCode,401);
+  assert.equal((await get("/api/workspace",ui)).statusCode,200);
+});
