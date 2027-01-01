@@ -284,3 +284,35 @@ test("相同人工身份跨平台不变成第二人，完全重复的原文不�
   assert.equal(result.firstTimeUnknown, 2);
   assert.equal(result.fresh, 1);
 });
+
+test("首收录来源解除关联后重建按当前关联时间计数，不虚增首收录、净新或其他源重叠", () => {
+  const now = new Date("2027-01-01T05:00:00Z");
+  const discoveredAt = "2026-11-20T05:00:00Z";
+  const reattachedAt = new Date("2026-12-31T05:00:00Z");
+  const e = item(1, { firstSourceId: 1, sourceIds: [1, 2], discoveredAt, publishedAt: discoveredAt });
+  const sources = [source, { ...source, id: 2 }];
+  const summarize = (firstSeenAt: Date | null) => summarizeSourceQuality(
+    sources, [e], [], [
+      { sourceId: 1, evidenceId: 1, firstSeenAt },
+      { sourceId: 2, evidenceId: 1, firstSeenAt: null },
+    ], [], [], [], [], now,
+  );
+  for (const period of summarize(reattachedAt).periods) {
+    const [original, alternate] = period.sources;
+    assert.equal(original.evidence?.observed, 1);
+    assert.equal(original.evidence?.firstCollected, 0);
+    assert.equal(original.evidence?.fresh, 0);
+    assert.equal(original.evidence?.overlap, 0);
+    assert.equal(original.evidence?.undatedAssociations, 0);
+    assert.equal(alternate.evidence?.observed, 0);
+    assert.equal(alternate.evidence?.undatedAssociations, 1);
+    assert.equal(period.uniqueEvidence, 1);
+    assert.equal(period.uniqueFirstCollected, 0);
+  }
+  for (const period of summarize(null).periods) {
+    assert.equal(period.sources[0].evidence?.observed, 0);
+    assert.equal(period.sources[0].evidence?.undatedAssociations, 0); // legacy original discovery time is known
+    assert.equal(period.sources[1].evidence?.undatedAssociations, 1);
+    assert.equal(period.uniqueEvidence, 0);
+  }
+});

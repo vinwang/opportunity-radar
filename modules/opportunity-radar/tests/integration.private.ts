@@ -103,6 +103,25 @@ test("upgrading an existing private library preserves progress, reviews and link
   assert.equal(quality.legacyComplete, 1);
   assert.equal(quality.completeRate, null);
   assert.equal(quality.evidence?.undatedAssociations, 1);
+  // 已部署 0013/0014 的专用库可能没有质量元数据。新迁移修注释而不改原关联和批次。
+  await db`insert into radar.source_runs(source_id,started_at,finished_at,outcome)
+    values(${source.id},now(),now(),'partial')`;
+  const before = await db`select id,source_id,started_at,finished_at,outcome from radar.source_runs order by id`;
+  await db`comment on table radar.source_runs is null`;
+  await db`comment on column radar.source_runs.outcome is null`;
+  await db`comment on column radar.origins.first_seen_at is null`;
+  await initialize(db);
+  await initialize(db);
+  assert.deepEqual([...(await db`select id,source_id,started_at,finished_at,outcome from radar.source_runs order by id`)], [...before]);
+  const [preserved] = await db`select first_seen_at from radar.origins where source_id=${source.id}`;
+  assert.equal(preserved.firstSeenAt, null);
+  const comments = await db`select obj_description('radar.source_runs'::regclass,'pg_class') as note
+    union all select col_description(attrelid,attnum) from pg_attribute
+    where attrelid='radar.source_runs'::regclass and attnum>0 and not attisdropped
+    union all select col_description(attrelid,attnum) from pg_attribute
+    where attrelid='radar.origins'::regclass and attname='first_seen_at'`;
+  assert.equal(comments.length, 7);
+  assert.ok(comments.every((r) => /[\u4e00-\u9fff]/.test(r.note)));
 });
 
 test("48-hour manual source trial · isolated schedule, expiry, recovery and API request limits", async (t) => {

@@ -60,9 +60,11 @@ export function summarizeSourceQuality(
     const key = o.sourceId + "/" + o.evidenceId;
     if (!e || !allowed.has(o.sourceId) || !(e.sourceIds ?? [e.sourceId]).includes(o.sourceId) || seen.has(key)) continue;
     seen.add(key);
-    const first = e.firstSourceId === o.sourceId ? Date.parse(e.discoveredAt) : NaN;
-    const entered = o.firstSeenAt?.getTime() ?? NaN;
-    const time = Number.isFinite(first) ? first : Number.isFinite(entered) ? entered : null;
+    // A detached origin may have been reattached after the first global
+    // discovery. Use the actual current association time whenever recorded.
+    const entered = o.firstSeenAt?.getTime() ??
+      (e.firstSourceId === o.sourceId ? Date.parse(e.discoveredAt) : NaN);
+    const time = Number.isFinite(entered) ? entered : null;
     if (!observed.has(o.sourceId)) observed.set(o.sourceId, []);
     observed.get(o.sourceId)!.push({ time, evidence: e });
   }

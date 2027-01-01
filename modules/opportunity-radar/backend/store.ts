@@ -87,6 +87,13 @@ export async function initialize(db: Db) {
       and attname='first_seen_at' and not attisdropped) as installed`;
     if (!originSeen.installed)
       await tx.unsafe(await readFile(new URL("../db/0014_origin_seen.sql", import.meta.url), "utf8")).simple();
+    const [qualityComments] = await tx`select obj_description('radar.source_runs'::regclass,'pg_class') is not null
+      and not exists(select 1 from pg_attribute where attrelid='radar.source_runs'::regclass and attnum>0 and not attisdropped
+        and col_description(attrelid,attnum) is null)
+      and exists(select 1 from pg_attribute where attrelid='radar.origins'::regclass and attname='first_seen_at' and not attisdropped
+        and col_description(attrelid,attnum) is not null) as installed`;
+    if (!qualityComments.installed)
+      await tx.unsafe(await readFile(new URL("../db/0015_quality_comments.sql", import.meta.url), "utf8")).simple();
   });
 }
 
