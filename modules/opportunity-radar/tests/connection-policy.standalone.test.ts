@@ -102,3 +102,11 @@ test("本机 Agent marker 需当前用户私有普通文件；权限或重建变
   symlinkSync(other,marker);
   assert.equal(agentReadGeneration(dir),null);
 });
+
+
+test("TCP 回环实例不查工作目录模型凭据，也不允许调用模型",async()=>{
+  const {gptKeyReady,keyBaseUrl,gptJson}=await import("../backend/gpt.ts");
+  const db={options:{host:["127.0.0.1"]}} as import("../backend/store.ts").Db;
+  assert.equal(gptKeyReady(db),false);assert.equal(keyBaseUrl(db),null);
+  await assert.rejects(gptJson(db,"gpt-4.1-mini",1,"demand","synthetic",{},()=>null),/隔离部署不发送/);
+});

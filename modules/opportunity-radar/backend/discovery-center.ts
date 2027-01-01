@@ -34,7 +34,20 @@ const author=(e:Evidence)=>e.authorKey?.normalize("NFKC").trim().toLowerCase();
 const thread=(e:Evidence)=>e.platform+":"+e.threadId;
 const mirror=(a:Evidence,b:Evidence)=>identityKeyForUrl(a.url,{keepFragment:true})===identityKeyForUrl(b.url,{keepFragment:true})||
   (!!body(a)&&body(a)===body(b));
-const sameCase=(a:Evidence,b:Evidence)=>(knownAuthor(a.authorKey)&&knownAuthor(b.authorKey)&&author(a)===author(b))||thread(a)===thread(b)||mirror(a,b);
+const sameCase=(a:Evidence,b:Evidence)=>(knownAuthor(a.authorKey)&&knownAuthor(b.authorKey)&&author(a)===author(b))||(!!a.threadId.trim()&&!!b.threadId.trim()&&thread(a)===thread(b))||mirror(a,b);
+// Duplicate evidence can be transitive: A/B same author and B/C same
+// original. A and C must not appear as independent because B was discarded.
+// At most 30 manually linked rows or 60 brief candidates are compared.
+function caseComponents(items:Evidence[]) {
+  const parents=items.map((_,i)=>i);
+  const root=(i:number):number=>parents[i]===i?i:(parents[i]=root(parents[i]));
+  for(let i=0;i<items.length;i++)for(let j=0;j<i;j++){
+    if(items[i].id===items[j].id||sameCase(items[i],items[j]))parents[root(i)]=root(j);
+  }
+  const groups=new Map<number,Evidence[]>();
+  items.forEach((e,i)=>{const r=root(i);if(!groups.has(r))groups.set(r,[]);groups.get(r)!.push(e);});
+  return [...groups.values()];
+}
 const confirmedPain=(e:Evidence)=>e.confirmed&&e.kind==="pain"&&!e.resolved&&!e.supplyLocked;
 const counter=(e:Evidence)=>e.confirmed&&(e.resolved||e.kind==="counter"||e.kind==="supply");
 const freeClue=(e:Evidence)=>counter(e)&&/\b(?:free(?:ware)?|built[- ]in|no cost)\b|免费|内置|无费用/i.test(e.title+" "+e.text+" "+e.reason);
@@ -44,10 +57,7 @@ const freeClue=(e:Evidence)=>counter(e)&&/\b(?:free(?:ware)?|built[- ]in|no cost
 export function summarizeDirection(items:Evidence[]) {
   const visible=items.filter(e=>!e.withdrawn&&validLink(e.url));
   const pain=visible.filter(confirmedPain);
-  const unique:Evidence[]=[];
-  for(const e of pain.filter(e=>knownAuthor(e.authorKey)&&!!e.threadId.trim()).sort((a,b)=>a.id-b.id)){
-    if(!unique.some(x=>sameCase(x,e)))unique.push(e);
-  }
+  const unique=caseComponents(pain).filter(group=>group.some(e=>knownAuthor(e.authorKey)&&!!e.threadId.trim()));
   return {visible:visible.length,unreviewed:visible.filter(e=>!e.confirmed).length,confirmedPain:pain.length,
     independentCases:unique.length,unknownAuthors:pain.filter(e=>!knownAuthor(e.authorKey)||!e.threadId.trim()).length,
     counters:visible.filter(counter).length,freeAlternatives:visible.filter(freeClue).length,
@@ -200,6 +210,55 @@ type BriefItem={type:"direction"|"raw";id:number;title:string;reason:string;publ
 function firstPersonCue(e:Evidence) {
   return /\b(?:i|we|my|our)\b.{0,100}\b(?:every|have to|need to|spen[dt]|struggl\w*|couldn['’]t|can['’]t|unable|keep|wish|difficult|take care)\b|我(?:们)?.{0,45}(?:每次|每周|每天|不得不|需要|反复|试了|想找|无法|耗时)/is.test(e.title+" "+e.text);
 }
+// These are broad review cues, not a task taxonomy or a demand label. Require
+// operational burden *and* a recurring/workflow cue before preferring an
+// unreviewed task to a generic error. Unmatched languages still get exploration.
+export function operationalBurdenCue(e:Pick<Evidence,"title"|"text">) {
+  const text=(e.title+" "+e.text).normalize("NFKC");
+  const workflow=/\b(?:every|each|daily|weekly|monthly|repeatedly|recurr\w*|always|again|keep\w*|ongoing|per\s+(?:day|week|month|order|item|customer|case)|workflow|process\w*|queue|approval|review\w*|manually|by hand|follow[ -]?up|back[ -]?and[ -]?forth)\b|每[次天周週月单單件]|逐[个個件项項]|反复|反覆|重复|重複|流程|审批|審批|手动|手動|人工|积压|積壓|跟进|跟進/i.test(text);
+  const burden=/\b(?:[0-9]+(?:[.,][0-9]+)?\s*(?:seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?)|(?:spen[dt]|tak(?:e|es|ing)|wast\w*)\s+(?:too much |a lot of )?(?:time|hours|days|minutes)|time[ -]consuming|costly|expensive|overcharg\w*|(?:delay|block|stall|stuck|bottleneck|backlog|chase|chasing|slow\w*|wait\w*)|(?:pay|paying|costs?)\s+(?:for|per|extra))\b|[0-9]+\s*(?:秒|分钟|分鐘|小时|小時|天|週|周)|耗时|耗時|花费时间|花費時間|等待|拖延|耽误|耽誤|卡住|阻塞|停滞|停滯|费时|費時|浪费|浪費|太贵|太貴|额外收费|額外收費/i.test(text);
+  return workflow&&burden;
+}
+export function discoveryBriefScore(e:Evidence) {
+  if(e.confirmed&&e.kind==="noise")return 0;
+  if(e.confirmed&&e.kind==="pain")return 5;
+  if(e.demand?.kind==="repeat"||e.demand?.kind==="pain")return 4;
+  if(operationalBurdenCue(e))return 3.5;
+  if(e.kind==="pain")return 3;
+  return checkAgain(e)||keywordClue(e.title,e.text)||firstPersonCue(e)?2:0;
+}
+function dateRank(e:Evidence) {
+  return !e.publishedAt||e.publishedAt>e.discoveredAt?1:e.historical?0:2;
+}
+export function pickDiscoveryBrief(raw:Evidence[],limit:number) {
+  const eligible=raw.filter(e=>validLink(e.url)&&!e.withdrawn&&!e.resolved&&!e.supplyLocked&&["pain","related","noise"].includes(e.kind)&&!(e.confirmed&&e.kind==="noise")&&
+    (e.confirmed&&e.kind==="pain"||!["solved","supply"].includes(e.demand?.kind??"")));
+  const score=discoveryBriefScore;
+  const ranked=eligible.sort((a,b)=>score(b)-score(a)||dateRank(b)-dateRank(a)||b.discoveredAt.localeCompare(a.discoveredAt)||b.id-a.id);
+  const groups=caseComponents(ranked);
+  const candidates=groups.map(g=>g[0]);
+  const picks:Evidence[]=[];
+  const sources=new Set<number>();
+  while(picks.length<limit&&candidates.some(e=>score(e)>=3.5)) {
+    const level=score(candidates[0]);
+    const index=candidates.findIndex(e=>score(e)===level&&!sources.has(e.sourceId));
+    const e=candidates.splice(index<0?0:index,1)[0];
+    picks.push(e);sources.add(e.sourceId);
+  }
+  // Lower signals cannot fill the list. At most one weak rule-only cue
+  // and one openly unscored check, if there is room after stronger evidence.
+  // If only one exploratory slot remains, prefer the unscored check because
+  // it is not gated by the limited languages of our heuristic.
+  const byNovelSource=(a:Evidence,b:Evidence)=>Number(sources.has(a.sourceId))-Number(sources.has(b.sourceId))||dateRank(b)-dateRank(a)||b.discoveredAt.localeCompare(a.discoveredAt)||b.id-a.id;
+  const unknowns=candidates.filter(e=>!score(e)&&!e.confirmed&&(e.kind==="related"||e.kind==="noise"));
+  const weak=candidates.filter(e=>score(e)>0&&score(e)<3.5).sort((a,b)=>score(b)-score(a)||byNovelSource(a,b))[0];
+  if(weak&&picks.length<limit&&(!unknowns.length||picks.length+1<limit)){
+    picks.push(weak);sources.add(weak.sourceId);
+  }
+  const unknown=unknowns.sort(byNovelSource)[0];
+  if(unknown&&picks.length<limit)picks.push(unknown);
+  return picks;
+}
 export function readDiscoveryOverview(db:Db,workerOk:boolean,now=new Date()){
   return db.begin("isolation level repeatable read read only",async tx=>{
     const {allowed,rows}=await evidenceScope(tx);
@@ -212,7 +271,8 @@ export function readDiscoveryOverview(db:Db,workerOk:boolean,now=new Date()){
       count(*) filter(where outcome='complete' and finished_at<=${now})::int as complete,
       count(*) filter(where outcome<>'complete' and finished_at<=${now})::int as incomplete,
       count(*) filter(where finished_at is null or finished_at>${now})::int as running
-      from radar.source_runs where source_id=any(${active.map(s=>s.id)}::int[]) and started_at between ${start} and ${now} group by source_id`;
+      from radar.source_runs where source_id=any(${active.map(s=>s.id)}::int[]) and started_at<=${now}
+        and (finished_at is null or finished_at>=${start}) group by source_id`;
     const receipts=new Map(observed.map(r=>[r.sourceId,r]));
     const coverage=active.map(s=>({id:s.id,name:s.name,mode:mode(s)!,kind:s.kind,permitted:allowedIds.has(s.id),
       scheduled:s.enabled&&s.intervalHours>0&&!s.trialEndsAt,state:s.state,lastCompleteAt:iso(s.lastSuccess),
@@ -236,27 +296,33 @@ export function readDiscoveryOverview(db:Db,workerOk:boolean,now=new Date()){
     // Separate bounded buckets prevent a high-volume recognized category from
     // consuming every slot before an unfamiliar single case can reach review.
     const rawRows=await tx<{id:number}[]>`select id from (
-      select e.id,row_number() over(partition by e.kind order by e.discovered_at desc,e.id desc) n
-      from radar.evidence e where ${availableEvidence(tx)} and ${visibleOrigin(tx,broad)} and e.discovered_at between ${start} and ${now}
-      and not e.supply_locked and not e.resolved and e.kind in ('pain','related','noise')
+      select id,row_number() over(partition by kind order by
+        case when recent_rank<=8 then 0 else 1 end,
+        case when recent_rank<=8 then recent_rank else source_rank end,
+        discovered_at desc,id desc) n
+      from (
+      select e.id,e.kind,e.discovered_at,
+        row_number() over(partition by e.kind order by
+          case when e.published_at is null or e.published_at>e.discovered_at then 1 when e.historical then 2 else 0 end,e.discovered_at desc,e.id desc) recent_rank,
+        row_number() over(partition by e.kind,origin.source_id order by
+          case when e.published_at is null or e.published_at>e.discovered_at then 1 when e.historical then 2 else 0 end,e.discovered_at desc,e.id desc) source_rank
+      from radar.evidence e
+      join lateral (select min(o.source_id) source_id from radar.origins o join radar.sources s on s.id=o.source_id
+        where o.evidence_id=e.id and o.source_id=any(${broad}::int[]) and (s.kind<>'manual' or e.manual)) origin on origin.source_id is not null
+      where ${availableEvidence(tx)} and e.discovered_at between ${start} and ${now}
+      and not e.supply_locked and not e.resolved and e.kind in ('pain','related','noise') and not (e.confirmed and e.kind='noise')
       and not exists(select 1 from radar.discovery_direction_links l join radar.discovery_directions d on d.id=l.direction_id where l.evidence_id=e.id and d.state='watch')
+      ) by_source
     ) samples where n<=20`;
     const raw=rawRows.length?await evidenceList(tx,rawRows.map(r=>r.id),broad):[];
     if(raw.length)await applyDemand(tx,raw,await aiSettings(db,tx),true);
-    const score=(e:Evidence)=>e.confirmed&&e.kind==="pain"?5:e.demand?.kind==="repeat"||e.demand?.kind==="pain"?4:e.kind==="pain"?3:checkAgain(e)||keywordClue(e.title,e.text)||firstPersonCue(e)?2:0;
-    const ranked=raw.filter(e=>validLink(e.url)&&score(e)>0).sort((a,b)=>score(b)-score(a)||b.id-a.id);
-    const novelty=ranked.find(e=>(e.kind==="noise"||(!e.group&&!e.confirmed))&&firstPersonCue(e));
-    const picks:Evidence[]=[];
-    for(const e of [...(novelty?[novelty]:[]),...ranked]){
-      if(!picks.some(x=>x.id===e.id||sameCase(x,e)))picks.push(e);
-      if(picks.length>=5)break;
-    }
+    const picks=pickDiscoveryBrief(raw,5-Math.min(2,chosen.length));
     const suggestions:BriefItem[]=picks.map(e=>({type:"raw",id:e.id,title:e.title,source:e.sourceName,
       publishedAt:e.publishedAt,discoveredAt:e.discoveredAt,historical:e.historical,
-      reason:(e.confirmed?"人工核实原文，方向仍待验":score(e)===4?"已有当前 AI 初判，待核":e.id===novelty?.id?"陌生/未分类任务提示，待核":"规则提示，待人工核对")+"；先找独立第二例及现成替代。"}));
+      reason:discoveryBriefScore(e)===0?"未分类抽样，未判断需求；先核对是否为具体亲历问题，再决定是否补查。":(discoveryBriefScore(e)<3.5?(e.confirmed?"已核原文的弱线索，未判断持续负担":"规则痛点/故障候选，仅当前反馈，未见持续负担线索，待核"):e.confirmed?"人工核实原文，方向仍待验":discoveryBriefScore(e)===4?"已有当前 AI 初判，待核":"重复任务或流程负担提示，待核")+"；先找独立第二例及现成替代。"}));
     const items=[...chosen.slice(0,2),...suggestions.slice(0,5-Math.min(2,chosen.length))].concat(chosen.slice(2)).slice(0,5);
     return {start:iso(start),end:iso(now),workerOk,raw:{...lane("raw"),counts:count},context:lane("context"),sources:coverage,
       brief:{items,examinedCandidates:rawRows.length,ruleSampleLimit:60,readingTargetMinutes:10,
-        note:"今日收录（含回灌/日期未知）限量规则初选及人工方向，非全网、非市场需求结论；无完整覆盖不代表无机会。"}};
+        note:"今日收录（含回灌/日期未知）按类别与来源限量初选、人工方向；至多一个弱线索与一个未分类抽样，缺强线索不凑数，抽样不判断需求。非全网、非市场需求结论；无完整覆盖不代表无机会。"}};
   });
 }

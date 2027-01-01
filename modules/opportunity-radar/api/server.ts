@@ -58,6 +58,8 @@ export function privateApi(
     webParser?: boolean;
     workerOk: () => boolean;
     agentReadGeneration?: () => string | null;
+    isolatedOffline?:boolean;
+    instance?:string;
   },
 ) {
   if (config.access.length < 20) throw new Error("本机访问口令未配置");
@@ -131,6 +133,16 @@ export function privateApi(
     }
     return payload;
   });
+  // Explicit isolated deployment is a staging workspace, not a live source
+  // runner. Keep local imports/review and no-network source saving available.
+  if(config.isolatedOffline)app.addHook("preHandler",async req=>{
+    const route=req.routeOptions.url??"";
+    if(req.method!=="POST")return;
+    const body=req.body as {action?:string}|undefined;
+    if(["/api/sources/preview","/api/sources/trial","/api/ai","/api/demand","/api/inquiries","/api/products/:key/research"].includes(route)||
+      route==="/api/schedule"&&body?.action==="start"||route==="/api/sources/:id"&&body?.action==="sync")
+      throw new Problem("云端隔离验收：不执行真实采集、模型或外部调查；本机导入与核对仍可用",403);
+  });
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, _req, reply) => {
     if (err instanceof Problem) return reply.code(err.status).send({ error: err.message });
     if (err instanceof z.ZodError) {
@@ -148,7 +160,7 @@ export function privateApi(
   });
   app.get("/api/health", async () => {
     await db`select 1`;
-    return { ok: config.workerOk(), service: "opportunity-radar" };
+    return { ok: config.workerOk(), service: "opportunity-radar", ...(config.instance?{instance:config.instance}:{}) };
   });
   app.post("/api/login", async (req) => {
     const { access, scope } = z.strictObject({ access: z.string().max(256), scope:z.literal("reader").optional() }).parse(req.body);
@@ -203,7 +215,7 @@ export function privateApi(
   app.addHook("onClose",async()=>{if(stopNotice)await stopNotice();});
   const version=(lane:"full"|"pool"|"evidence"="full")=>[epoch,lane==="full"?revision:lane==="pool"?poolRevision:evidenceRevision,day(new Date()),lane==="evidence"?0:Number(config.workerOk())].join(":");
   const flags=()=>({webParser:config.webParser??false,redditConfigured,redditIssue:config.redditIssue??false,
-    workerOk:config.workerOk(),youtubeConfigured:config.youtube});
+    workerOk:config.workerOk(),youtubeConfigured:config.youtube,...(config.isolatedOffline?{isolatedOffline:true}:{})});
   app.get("/api/workspace/status",async()=>{
     const [row]=await db`select exists(select 1 from radar.sources where state in ('queued','running'))
        or exists(select 1 from radar.demand_reviews where state in ('queued','running'))

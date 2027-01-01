@@ -2763,6 +2763,16 @@ test("发现中心独立背景、当前原文单例、人工二例与反证、�
   const incomplete=(await get("/api/discovery/overview")).json();
   assert.equal(incomplete.raw.status,"incomplete");
   assert.equal(incomplete.raw.counts.total,1);
+  // Coverage is by actual completion time, including an overlapping batch
+  // that began before the Beijing calendar day.
+  const {beijingMidnight,beijingDate}=await import("@aihot/contracts/time");
+  const midnight=beijingMidnight(beijingDate(new Date()));
+  await db`insert into radar.source_runs(source_id,started_at,finished_at,outcome)
+    values(${broad},${new Date(midnight.getTime()-3600000)},${midnight},'complete')`;
+  const across=(await get("/api/discovery/overview")).json();
+  assert.equal(across.raw.completeSources,1);
+  assert.equal(across.sources.find((s:{id:number})=>s.id===broad).complete,1);
+
 
 
   const confirm=async(evidenceId:number,kind:"pain"|"counter",person:string,resolved=false)=>{

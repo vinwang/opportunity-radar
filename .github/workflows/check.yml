@@ -68,6 +68,8 @@ jobs:
           /usr/lib/postgresql/17/bin/pg_restore --version
       - name: Typecheck
         run: npm run typecheck
+      - name: Radar offline checks
+        run: npm run radar:check
       - name: Build web
         run: npm run build -w @aihot/web
 
@@ -131,6 +133,18 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # Compose intentionally consumes an external PostgreSQL; the CI job owns
+    # this disposable service rather than adding a production db container.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: aihot
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: aihot
+        ports: ["5432/tcp"]
+        options: >-
+          --health-cmd "pg_isready -U aihot" --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -138,12 +152,15 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Configure a throwaway site
+        env:
+          CI_DATABASE_URL: postgres://aihot:ci@host.docker.internal:${{ job.services.postgres.ports[5432] }}/aihot
         run: |
           node scripts/init-env.ts --llm-key ci-not-a-real-key
           # No outside calls in CI: nothing is collected and no model is asked.
           sed -i 's/^COLLECT_ENABLED=.*/COLLECT_ENABLED=false/; s/^MODEL_CALLS_ENABLED=.*/MODEL_CALLS_ENABLED=false/' .env
           # The smoke check reaches the site by its compose service name.
           echo "MCP_ALLOWED_HOSTS=api" >> .env
+          printf 'DATABASE_URL=%s\n' "$CI_DATABASE_URL" >> .env
       - name: Build and start with docker compose
         run: docker compose up -d --build
       - name: Smoke check
@@ -151,7 +168,7 @@ jobs:
           for i in $(seq 1 90); do curl -fsS -o /dev/null http://127.0.0.1:3000/api/health 2>/dev/null && break; sleep 2; done
           docker compose ps
           docker compose run --rm --no-deps --entrypoint node setup scripts/smoke.ts --base http://api:3000
-          docker compose exec -T db psql -U aihot -d aihot -Atc "select count(*) from sources" | grep -qx "$(node -p "require('./industry/sources.json').sources.length")"
+          docker compose run --rm --no-deps --entrypoint sh setup -c 'psql "$DATABASE_URL" -X -Atc "select count(*) from sources"' | grep -qx "$(node -p "require('./industry/sources.json').sources.length")"
       - name: Logs
         if: failure()
         run: docker compose logs --tail 80

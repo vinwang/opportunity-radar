@@ -467,6 +467,7 @@ function App() {
             <button onClick={() => load()}>重试</button>
           </div>
         )}
+        {d.isolatedOffline&&<div className="notice" role="status">云端隔离验收工作台 · 不执行真实采集、模型或外部调查。可本机导入、浏览和核对；与原用户电脑的数据独立。</div>}
         {d.workerOk === false && (
           <div className="notice error" role="alert">
             采集进程已离线，请先重启本机服务。现有记录仍可查看。

@@ -28,9 +28,14 @@ export function connect(dir: string): Db {
   return postgres({ ...dbOptions(dir), onnotice: () => {}, transform: { column: { from: postgres.toCamel } } });
 }
 
-export async function initialize(db: Db) {
+export async function initialize(db: Db,cloud?:{cluster:string;port:number}) {
   await db.begin(async (tx) => {
-    const [own] = await tx`select current_database()='opportunity_radar' and current_user='opportunity_radar'
+    if(cloud&&(!/^radar_cloud_[a-f0-9]{20}$/.test(cloud.cluster)||!Number.isInteger(cloud.port)||cloud.port<49152||cloud.port>65535))
+      throw new Error("云端专用实例标识无效");
+    const [own] = cloud?await tx`select current_database()='opportunity_radar' and current_user='opportunity_radar'
+      and inet_server_addr()='127.0.0.1'::inet and inet_server_port()=${cloud.port} and current_setting('cluster_name')=${cloud.cluster}
+      and exists(select 1 from pg_roles where rolname=current_user and not rolsuper) as ok`:
+      await tx`select current_database()='opportunity_radar' and current_user='opportunity_radar'
       and inet_server_addr() is null and current_setting('cluster_name')='opportunity_radar' as ok`;
     if (!own.ok) throw new Error("非专用数据库，已停止");
     await tx`select pg_advisory_xact_lock(5831074)`;

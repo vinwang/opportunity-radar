@@ -328,3 +328,75 @@ test("冻结需求挑战集：同批比较原规则和显式提供的 AI 票；�
   assert.throws(() => evaluateDemand(data, { ...predictions, outputs: [{ ...predictions.outputs[0], vote: { kind: "pain", action: "verify", object: 200 } }] }));
   assert.throws(() => evaluationInputs({ ...data, provenance: "human" }), /出处和冻结修订标识/);
 });
+
+
+test("待验证方向把作者、讨论及镜像的传递重复视为同一案例，不夸大第二例",async()=>{
+  const {summarizeDirection}=await import("../backend/discovery-center.ts");
+  const item=(id:number,authorKey:string,url:string,text:string,threadId:string)=>({
+    id,platform:"rss",authorKey,url,text,threadId,kind:"pain",confirmed:true,resolved:false,supplyLocked:false,
+    withdrawn:false,title:"Actual task",reason:"核实原文"
+  }) as Evidence;
+  const a=item(1,"author-a","https://example.org/a","I have to check the first file.","a");
+  const b=item(2,"author-a","https://example.org/b","Manual repeat from the same person.","b");
+  const c=item(3,"author-c","https://example.org/b","Manual repeat from the same person.","c");
+  const d=item(4,"author-d","https://example.org/d","A different case with independent content.","d");
+  for(const trio of [[a,b,c],[c,b,a],[a,c,b]])assert.equal(summarizeDirection(trio).independentCases,1);
+  assert.equal(summarizeDirection([a,b,c,d]).independentCases,2);
+});
+
+test("简报优先可核的重复任务负担，保留已核痛点与来源分散、未分类抽样；不把抽样当需求",async()=>{
+  const {discoveryBriefScore,pickDiscoveryBrief}=await import("../backend/discovery-center.ts");
+  const sample=(id:number,text:string,overrides:Partial<Evidence>={})=>({
+    id,platform:"rss",sourceId:id%3+1,url:"https://example.org/"+id,authorKey:"alias-"+id,threadId:"thread-"+id,
+    kind:"related",title:"Discussion "+id,text,confirmed:false,withdrawn:false,resolved:false,supplyLocked:false,
+    discoveredAt:"2027-01-01T05:00:00Z",publishedAt:null,historical:false,group:null,...overrides
+  }) as Evidence;
+  const repeat=sample(1,"We manually reconcile each packing slip. It takes 40 minutes.");
+  const flow=sample(2,"Workflow: the queue keeps getting stuck waiting for signatures.");
+  const chinese=sample(3,"我每週逐件分類樣品，耗時兩小時。");
+  const generic=sample(4,"Bug: cannot open the toolbar.");
+  const japanese=sample(5,"毎週、陶器のサンプルを一つずつ仕分けするのに二時間かかります。",{kind:"noise"});
+  const confirmed=sample(6,"Other",{kind:"pain",confirmed:true});
+  const solved=sample(7,"Every task took hours.",{demand:{kind:"solved",action:"",object:""}});
+  const supply=sample(8,"Each item takes 3 days.",{supplyLocked:true});
+  const ai=sample(9,"Another task",{demand:{kind:"pain",action:"",object:""}});
+  for(const e of [repeat,flow,chinese])assert.ok(discoveryBriefScore(e)>discoveryBriefScore(generic));
+  assert.ok(discoveryBriefScore(confirmed)>discoveryBriefScore(ai));
+  assert.ok(discoveryBriefScore(ai)>discoveryBriefScore(repeat));
+  assert.equal(discoveryBriefScore(japanese),0);
+  const pool=[generic,repeat,chinese,flow,confirmed,ai,japanese,solved,supply];
+  assert.deepEqual(new Set(pickDiscoveryBrief(pool,5).map(e=>e.id)),new Set([1,2,3,6,9]));
+  const exploration=pickDiscoveryBrief([japanese,generic,supply,solved],1);
+  assert.equal(exploration.length,1);assert.equal(exploration[0].id,5);
+  assert.deepEqual(pickDiscoveryBrief([japanese,generic],0),[]);
+  const duplicates=[sample(10,"same time-consuming daily task"),sample(11,"same time-consuming daily task"),sample(12,"manual weekly ticket review takes 40 minutes")];
+  assert.equal(pickDiscoveryBrief(duplicates,5).length,2);
+  const sameSource=[sample(13,"each box takes 5 minutes",{sourceId:1}),sample(14,"each shipment takes 5 minutes",{sourceId:1}),
+    sample(15,"each pallet takes 5 minutes",{sourceId:2})];
+  assert.equal(new Set(pickDiscoveryBrief(sameSource,2).map(e=>e.sourceId)).size,2);
+});
+
+test("日常简报不会用五条泛故障凑数，未分类与弱提示各最多一条",async()=>{
+  const {pickDiscoveryBrief,discoveryBriefScore}=await import("../backend/discovery-center.ts");
+  const row=(id:number,text:string,overrides:Partial<Evidence>={})=>({
+    id,platform:"rss",sourceId:id%3+1,url:"https://example.org/unique/"+id,
+    authorKey:"alias-"+id,threadId:"thread-"+id,kind:"pain",title:"Post "+id,text,
+    confirmed:false,withdrawn:false,resolved:false,supplyLocked:false,
+    discoveredAt:"2027-01-01T05:00:00Z",publishedAt:null,historical:false,group:null,...overrides
+  }) as Evidence;
+  const bugs=Array.from({length:20},(_,i)=>row(i+1,"Error loading the component "+i+"."));
+  const unknowns=Array.from({length:12},(_,i)=>row(100+i,"サンプルについて "+i,{kind:"noise"}));
+  const task=row(200,"Each batch requires 2 hours of manual inspection.");
+  assert.equal(pickDiscoveryBrief(bugs,5).length,1);
+  const rejected=row(210,"Every task takes 2 hours.",{kind:"noise",confirmed:true});
+  assert.equal(discoveryBriefScore(rejected),0);
+  assert.deepEqual(pickDiscoveryBrief([rejected],5),[]);
+  const result=pickDiscoveryBrief([...bugs,...unknowns,task],5);
+  assert.equal(result.length,3);
+  assert.equal(result[0].id,200);
+  assert.equal(result.filter(e=>discoveryBriefScore(e)>0&&discoveryBriefScore(e)<3.5).length,1);
+  assert.equal(result.filter(e=>discoveryBriefScore(e)===0).length,1);
+  const high=Array.from({length:5},(_,i)=>row(300+i,"Reviewed situation "+i,{confirmed:true}));
+  assert.deepEqual(new Set(pickDiscoveryBrief([...bugs,...unknowns,...high],5).map(e=>e.id)),new Set(high.map(e=>e.id)));
+  assert.equal(pickDiscoveryBrief([...bugs,...unknowns],1).every(e=>discoveryBriefScore(e)===0),true);
+});

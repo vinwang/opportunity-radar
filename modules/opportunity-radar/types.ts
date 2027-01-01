@@ -274,6 +274,7 @@ export type QualityPeriod = {
 };
 export type SourceQuality = { periods: QualityPeriod[] };
 export interface Dashboard {
+  isolatedOffline?:boolean;
   workspaceVersion?: string;
   evidenceVersion?: string;
   poolOnly?: boolean;
