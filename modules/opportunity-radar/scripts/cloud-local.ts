@@ -7,7 +7,7 @@ import { closeSync,existsSync,lstatSync,mkdirSync,openSync,readFileSync,rmdirSyn
 import { join,resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
-import { backupCloudDb,cloudDbRunning,connectCloudDb,ensureCloudDir,ownsCloudListener,readCloudPrivate,startCloudDb,stopCloudDb,writeCloudPrivate,type CloudIdentity } from "./cloud-db.ts";
+import { backupCloudDb,cloudDbRunning,cloudHealth,connectCloudDb,ensureCloudDir,readCloudPrivate,startCloudDb,stopCloudDb,writeCloudPrivate,type CloudIdentity } from "./cloud-db.ts";
 import { privateApi } from "../api/server.ts";
 import { initialize,type Db } from "../backend/store.ts";
 import { work } from "../backend/worker.ts";
@@ -53,13 +53,7 @@ function instance(){
   if(!/^radar_cloud_[a-f0-9]{20}$/.test(m.cluster))throw new Error("专用实例标记无效");
   return m.cluster;
 }
-async function health(){
-  const r=await fetch(address+"/api/health",{redirect:"error",signal:AbortSignal.timeout(2000)});
-  if(!r.ok)return false;
-  const data=await r.json() as {ok?:boolean;service?:string;instance?:string};
-  return data.ok===true&&data.service==="opportunity-radar"&&data.instance===instance();
-}
-async function healthReady(){try{const r=current();return !!r&&ownsCloudListener(r.pid,3170)&&await health();}catch{return false;}}
+async function healthReady(){try{const r=current();return !!r&&await cloudHealth(r.pid,3170,instance());}catch{return false;}}
 async function bundle(){
   const {build}=await import("vite");
   await build({configFile:false,root:join(mod,"ui"),envDir:false,logLevel:"warn",

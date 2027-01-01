@@ -3,6 +3,7 @@
 import { execFile,spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { randomBytes,randomUUID } from "node:crypto";
+import { request } from "node:http";
 import { constants,closeSync,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readFileSync,realpathSync,readdirSync,readlinkSync,renameSync,unlinkSync,writeFileSync } from "node:fs";
 import { dirname,join,resolve } from "node:path";
 import postgres from "postgres";
@@ -115,6 +116,35 @@ export function ownsCloudListener(pid:number,port:number){
     try{return [readlinkSync(join(proc,"fd",fd))];}catch{return [];}
   });
   return sockets.length>0&&sockets.some(s=>owned.includes(s));
+}
+// Explicit local health check: global fetch may retain a startup proxy
+// dispatcher even after the private launcher clears environment variables.
+// A one-shot, non-proxy HTTP connection cannot follow redirects or reuse a
+// socket to a different listener. Only a verified local PID may be probed.
+export async function cloudHealth(pid:number,port:number,expectedInstance:string){
+  if(!Number.isInteger(port)||port<1||port>65535||!ownsCloudListener(pid,port))return false;
+  return new Promise<boolean>(resolve=>{
+    let done=false;
+    const finish=(value:boolean)=>{if(!done){done=true;clearTimeout(timer);resolve(value);}};
+    const req=request({hostname:"127.0.0.1",port,path:"/api/health",method:"GET",agent:false},res=>{
+      if(res.statusCode!==200){res.destroy();finish(false);return;}
+      const chunks:Buffer[]=[];let size=0;
+      res.on("data",(chunk:Buffer)=>{
+        size+=chunk.length;
+        if(size>4096){res.destroy();finish(false);return;}
+        chunks.push(chunk);
+      });
+      res.once("error",()=>finish(false));
+      res.once("end",()=>{
+        try{
+          const data=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          finish(data.ok===true&&data.service==="opportunity-radar"&&data.instance===expectedInstance);
+        }catch{finish(false);}
+      });
+    });
+    const timer=setTimeout(()=>{req.destroy();finish(false);},2000);
+    req.once("error",()=>finish(false));req.end();
+  });
 }
 function verifyListener(pid:string,data:string,port:number){
   const args=readFileSync(join("/proc",pid,"cmdline"),"utf8").split("\0");

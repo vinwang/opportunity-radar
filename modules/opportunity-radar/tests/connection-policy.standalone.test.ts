@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { cloudHealth } from "../scripts/cloud-db.ts";
 import { mkdtempSync,rmSync,writeFileSync,chmodSync,unlinkSync,linkSync,symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -109,4 +112,27 @@ test("TCP 回环实例不查工作目录模型凭据，也不允许调用模型"
   const db={options:{host:["127.0.0.1"]}} as import("../backend/store.ts").Db;
   assert.equal(gptKeyReady(db),false);assert.equal(keyBaseUrl(db),null);
   await assert.rejects(gptJson(db,"gpt-4.1-mini",1,"demand","synthetic",{},()=>null),/隔离部署不发送/);
+});
+
+test("隔离健康探测直连已核验的回环进程，不跟重定向、拒绝错误实例及超大响应",{skip:process.platform!=="linux"},async()=>{
+  const marker="radar_cloud_0123456789abcdef0123";
+  let mode="ok",requests=0;
+  const server=createServer((req,res)=>{
+    requests++;assert.equal(req.url,"/api/health");
+    if(mode==="redirect"){res.writeHead(302,{location:"https://example.org/unsafe"});res.end();return;}
+    if(mode==="large"){res.end(" ".repeat(4100));return;}
+    if(mode==="malformed"){res.end("{");return;}
+    res.end(JSON.stringify({ok:mode!=="unready",service:"opportunity-radar",instance:mode==="wrong"?"other":marker}));
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try{
+    const address=server.address();
+    assert.ok(address&&typeof address!=="string");
+    assert.equal(await cloudHealth(process.pid,address.port,marker),true);
+    for(mode of ["redirect","large","malformed","unready","wrong"]){
+      assert.equal(await cloudHealth(process.pid,address.port,marker),false,mode);
+    }
+    assert.equal(requests,6);
+  }finally{await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));}
 });
