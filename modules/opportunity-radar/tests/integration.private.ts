@@ -73,8 +73,8 @@ test("upgrading an existing private library preserves progress, reviews and link
     await db`insert into radar.cards(title,buyer,problem,alternative,gap,channel,next_step,stop_rule,decision,rationale,ratings)
     values('已有线索','团队','重复','手工','耗时','社区','询问','无损失','watch','待核','{"fit":1}') returning id`;
   const [proof] =
-    await db`insert into radar.evidence(platform,external_id,thread_id,type,url,title,body,historical,kind,level,reason,proof_for,confirmed)
-    values('hn','42','1','comment','https://example.org/t#42','历史','原摘要',true,'pain',2,'已核实询价',${card.id},true) returning id`;
+    await db`insert into radar.evidence(platform,external_id,thread_id,type,url,title,body,historical,kind,level,reason,proof_for,confirmed,author_key)
+    values('hn','42','1','comment','https://example.org/t#42','历史','原摘要',true,'pain',2,'已核实询价',${card.id},true,'legacy-author') returning id`;
   await db`insert into radar.links values(${card.id},${proof.id})`;
   await db`insert into radar.origins values(${source.id},${proof.id})`;
   await db`insert into radar.decisions(card_id,decision,note,score,unknown,level,snapshot)
@@ -96,6 +96,44 @@ test("upgrading an existing private library preserves progress, reviews and link
     (select count(*)::int from radar.activity where event='complete' and source_id=s.id and occurred_at=s.last_success) as events
     from radar.sources s where id=${source.id}`;
   assert.deepEqual({ ...migrated }, { supplyOnly: false, allowPublicDns: false, approvedAt: null, events: 1 });
+  const [origin] = await db`select first_seen_at from radar.origins where source_id=${source.id}`;
+  assert.equal(origin.firstSeenAt, null);
+  assert.equal((await db`select id from radar.source_runs`).length, 0);
+  const quality = (await dashboard(db, false)).sourceQuality!.periods[0].sources.find((s) => s.sourceId === source.id)!;
+  assert.equal(quality.legacyComplete, 1);
+  assert.equal(quality.completeRate, null);
+  assert.equal(quality.evidence?.undatedAssociations, 1);
+  // 已部署 0013/0014 的专用库可能没有质量元数据。新迁移修注释而不改原关联和批次。
+  await db`insert into radar.source_runs(source_id,started_at,finished_at,outcome)
+    values(${source.id},now(),now(),'partial')`;
+  const before = await db`select id,source_id,started_at,finished_at,outcome from radar.source_runs order by id`;
+  await db`comment on table radar.source_runs is null`;
+  await db`comment on column radar.source_runs.outcome is null`;
+  await db`comment on column radar.origins.first_seen_at is null`;
+  await initialize(db);
+  await initialize(db);
+  assert.deepEqual([...(await db`select id,source_id,started_at,finished_at,outcome from radar.source_runs order by id`)], [...before]);
+  const [preserved] = await db`select first_seen_at from radar.origins where source_id=${source.id}`;
+  assert.equal(preserved.firstSeenAt, null);
+  const comments = await db`select obj_description('radar.source_runs'::regclass,'pg_class') as note
+    union all select col_description(attrelid,attnum) from pg_attribute
+    where attrelid='radar.source_runs'::regclass and attnum>0 and not attisdropped
+    union all select col_description(attrelid,attnum) from pg_attribute
+    where attrelid='radar.origins'::regclass and attname='first_seen_at'`;
+  assert.equal(comments.length, 7);
+  assert.ok(comments.every((r) => /[\u4e00-\u9fff]/.test(r.note)));
+  const baselines = await db`select baseline,kind,occurred_at,acknowledged_at from radar.opportunity_events where card_id=${card.id}`;
+  assert.equal(baselines.length,4);
+  assert.ok(baselines.every((r) => r.baseline && r.occurredAt == null && r.acknowledgedAt == null));
+  assert.deepEqual((await dashboard(db,false)).cards.find((c) => c.id === card.id)?.progress?.events,[]);
+  // An unchanged semantic fact reviewed again after original content revision
+  // does not reconstruct a pre-upgrade reminder.
+  const { review } = await import("../backend/store.ts");
+  await db`update radar.evidence set confirmed=false,proof_for=null,revision=revision+1 where id=${proof.id}`;
+  const [revised] = await db`select revision from radar.evidence where id=${proof.id}`;
+  await db.begin((tx) => review(tx,proof.id,{revision:revised.revision,kind:"pain",level:2,cost:false,reason:"核对同一旧询价",
+    group:null,confirmed:true,proofFor:card.id,resolved:false}));
+  assert.equal((await db`select event_key from radar.opportunity_events where not baseline and card_id=${card.id}`).length,0);
 });
 
 test("48-hour manual source trial · isolated schedule, expiry, recovery and API request limits", async (t) => {
@@ -171,12 +209,24 @@ test("48-hour manual source trial · isolated schedule, expiry, recovery and API
     assert.equal(entry.firstSourceId, id);
     assert.equal(first.trialRuns, 1);
     assert.equal(first.total, 1);
+    const quality = (await dashboard(db, false)).sourceQuality!.periods[0].sources.find((s) => s.sourceId === id)!;
+    assert.equal(quality.complete, 1);
+    assert.equal(quality.finishedRuns, 1);
+    assert.equal(quality.legacyComplete, 0);
+    assert.equal(quality.evidence?.firstCollected, 1);
+    assert.equal(quality.evidence?.historical, 1);
+    assert.equal(quality.requestReservations, 1);
     within(first.nextAt, 6);
     assert.equal(await runNext(db, work), false);
     assert.equal(sends, 1);
     await db`update radar.sources set state='running',next_at=null where id=${id}`;
+    await db`insert into radar.source_runs(source_id,started_at) values(${id},now())`;
     await db`insert into radar.requests(source_id) values (${id})`;
     await recover(db);
+    const interruptedQuality = (await dashboard(db, false)).sourceQuality!.periods[0].sources.find((s) => s.sourceId === id)!;
+    assert.equal(interruptedQuality.interrupted, 1);
+    assert.equal(interruptedQuality.completeRate, .5);
+    assert.equal(interruptedQuality.uncertainRequests, 1);
     const resumed = await current(id);
     assert.equal(resumed.trialEndsAt, endsAt);
     assert.ok(resumed.checkpoint && resumed.state === "partial");
@@ -2285,4 +2335,534 @@ test("信源分组：跨组与授权拒绝，定时执行，周期、暂停和�
   assert.equal((await byId(supply)).nextAt, null);
   assert.equal((await byId(supply)).enabled, false);
   assert.equal((await byId(broad)).enabled, true);
+});
+
+test("私有机会变化：实际确认、批量新关联、原卡证据升级、到期及持久已读；拒绝越权或猜测键", async (t) => {
+  const { db, dir, cleanup } = await isolated(t);
+  await initialize(db);
+  const access = randomUUID();
+  const host = "127.0.0.1:3079";
+  let app = privateApi(db, { port: 3079, build: dir, access, youtube: false, workerOk: () => false });
+  cleanup.defer(() => app.close());
+  const post = (url: string, payload: object, authorization = "", origin = "http://" + host) =>
+    app.inject({ method:"POST", url, payload, headers:{host,authorization,origin,"x-radar":"1","content-type":"application/json"} });
+  const login = async () => "Bearer " + (await post("/api/login", {access})).json().session;
+  let auth = await login();
+  const get = (authorization = auth) => app.inject({method:"GET",url:"/api/workspace",headers:{host,authorization}});
+  const snapshot = async () => {
+    const res = await get();
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json<Dashboard>();
+  };
+  const evidence = (id: string, title: string, authorKey: string, platform = "hn") => ({
+    externalId: id, threadId: id, platform, type: "comment", url:"https://example.org/" + id,
+    title, text:"我每周手动核对订单：" + title, authorKey, publishedAt: new Date().toISOString(),
+  });
+  const add = async (value: ReturnType<typeof evidence>) => {
+    const res = await post("/api/evidence", value, auth);
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json().id as number;
+  };
+  const fields = {
+    title:"实际核实机会", buyer:"工作室", problem:"对账", alternative:"手工", gap:"时间", channel:"公开社区",
+    nextStep:"问实际成本", stopRule:"免费方案足够则停", rationale:"待重新核实", decision:"watch",
+    reviewOn:"2020-01-01", ratings:{},
+  };
+  const a = await add(evidence("a","原始困难甲","first"));
+  const b = await add(evidence("b","原始困难乙","second"));
+  const c = await add(evidence("c","反证丙","third"));
+  const created = await post("/api/cards",{...fields,evidenceIds:[a,b,c]},auth);
+  assert.equal(created.statusCode,200,created.body);
+  const cardId = created.json().id as number;
+  const current = async () => (await snapshot()).cards.find((card) => card.id === cardId)!;
+  const reviewOne = async (id: number, values: Record<string, unknown> = {}) => {
+    const row = (await snapshot()).evidence.find((e) => e.id === id)!;
+    const res = await post("/api/evidence/" + id + "/review", {
+      revision:row.revision, kind:"pain",level:1,cost:false,confirmed:true,proofFor:null,group:null,resolved:false,
+      reason:"实际人工核对这项证据",...values,
+    },auth);
+    assert.equal(res.statusCode,200,res.body);
+  };
+  const ack = (key: string, authorization = auth, target = cardId, origin?: string) =>
+    post("/api/cards/" + target + "/acknowledge",{key},authorization,origin);
+  assert.equal((await get("")).statusCode,401);
+  assert.equal((await current()).progress?.events.filter((e) => e.pending).length,1);
+  assert.equal((await current()).progress?.events[0].kind,"due");
+  assert.equal((await db`select event_key from radar.opportunity_events`).length,0); // GET does not create receipts
+  const due = (await current()).progress!.events[0];
+  assert.equal((await ack(due.key,"")).statusCode,401);
+  assert.equal((await ack(due.key,auth,cardId,"https://other.example.org")).statusCode,403);
+  assert.equal((await ack("0".repeat(64))).statusCode,409);
+  assert.equal((await ack(due.key)).statusCode,200);
+  const auth2 = await login();
+  assert.equal((await ack(due.key,auth2)).statusCode,200);
+  await reviewOne(a);
+  await reviewOne(a,{reason:"第二次核对同一内容，不是新事实"});
+  await reviewOne(b,{person:"同一跨平台人工代号"});
+  await reviewOne(b,{level:2,proofFor:cardId,person:"同一跨平台人工代号"});
+  await reviewOne(b,{level:3,proofFor:cardId,person:"同一跨平台人工代号"});
+  await reviewOne(b,{level:4,proofFor:cardId,person:"同一跨平台人工代号",reason:"人工核实本方案试点实际付款的证据"});
+  await reviewOne(c,{kind:"counter",level:0,reason:"核实已有替代，仍待评估"});
+  let events = (await current()).progress!.events;
+  assert.deepEqual(events.filter((e) => e.pending).map((e) => e.kind).sort(),["counter","demand","demand","pilot"]);
+  assert.equal(events.filter((e) => e.kind === "intent").length,1);
+  assert.equal(events.find((e) => e.kind === "intent")?.pending,false);
+  const pilot = events.find((e) => e.kind === "pilot")!;
+  assert.equal((await ack(pilot.key)).statusCode,200);
+  const [receipt] = await db`select acknowledged_at from radar.opportunity_events where event_key=${pilot.key}`;
+  assert.equal((await ack(pilot.key,auth2)).statusCode,200);
+  assert.deepEqual((await db`select acknowledged_at from radar.opportunity_events where event_key=${pilot.key}`)[0],receipt);
+  // Real process reconstruction of the same private API (session must log in again) preserves the ack.
+  await app.close();
+  app = privateApi(db, { port:3079,build:dir,access,youtube:false,workerOk:()=>false });
+  auth = await login();
+  assert.equal((await current()).progress!.events.find((e) => e.key === pilot.key)?.pending,false);
+  const x = await add(evidence("x","新关联困难丁","dup","hn"));
+  const y = await add(evidence("y","新关联困难戊","dup","github"));
+  await reviewOne(x,{person:"新关联同一个人工身份"});
+  await reviewOne(y,{person:"新关联同一个人工身份"});
+  assert.equal((await current()).progress!.events.filter((e) => e.kind === "demand").length,2);
+  const update = async (values: Record<string,unknown> = {}) => {
+    const existing = await current();
+    const res = await post("/api/cards/" + cardId,{...fields,evidenceIds:[a,b,c,x,y],version:existing.updatedAt,...values},auth);
+    assert.equal(res.statusCode,200,res.body);
+  };
+  await update();
+  events = (await current()).progress!.events;
+  assert.equal(events.filter((e) => e.kind === "demand").length,3);
+  assert.equal(events.find((e) => e.evidenceId === x && e.kind === "demand")?.pending,true);
+  assert.ok(!events.some((e) => e.evidenceId === y));
+  await update({decision:"paused"});
+  assert.equal((await current()).progress!.events.length,0);
+  assert.equal((await ack(pilot.key)).statusCode,409);
+  await update();
+  assert.equal((await current()).progress!.events.find((e) => e.key === pilot.key)?.pending,false);
+  const row = (await snapshot()).evidence.find((e) => e.id === b)!;
+  assert.equal((await post("/api/evidence/" + b + "/withdraw",{revision:row.revision},auth)).statusCode,200);
+  events = (await current()).progress!.events;
+  assert.ok(!events.some((e) => e.evidenceId === b));
+  assert.equal((await ack(pilot.key)).statusCode,409);
+  // 新卡的旧已核事实基线不是事件，解除再关联及上游无关修订复核不能重发。
+  const { savePage } = await import("../backend/store.ts");
+  const feed = await addSource(db,{name:"离线测试源",kind:"hn",target:"test-workflow"},false);
+  const capture = { ...evidence("known","既有已核问题","existing"),type:"comment" as const };
+  const saved = await db.begin((tx) => savePage(tx,feed,"hn",[capture],{historical:false}));
+  const known = saved.ids.get("known")!;
+  await reviewOne(known);
+  const baselineCard = (await post("/api/cards",{...fields,title:"既有事实基线",reviewOn:null,evidenceIds:[known]},auth)).json().id as number;
+  let old = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  assert.deepEqual(old.progress!.events,[]);
+  const baselineRows = await db`select event_key,occurred_at,acknowledged_at from radar.opportunity_events where card_id=${baselineCard} and baseline`;
+  assert.equal(baselineRows.length,2);
+  assert.ok(baselineRows.every((r) => r.occurredAt == null && r.acknowledgedAt == null));
+  assert.equal((await ack(baselineRows[0].eventKey,auth,baselineCard)).statusCode,409);
+  assert.equal((await post("/api/cards/" + baselineCard,{...fields,reviewOn:null,evidenceIds:[],version:old.updatedAt},auth)).statusCode,200);
+  old = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  assert.equal((await post("/api/cards/" + baselineCard,{...fields,reviewOn:null,evidenceIds:[known],version:old.updatedAt},auth)).statusCode,200);
+  await db.begin((tx) => savePage(tx,feed,"hn",[{...capture,text:capture.text+"，原文补充标点。"}],{historical:false}));
+  await reviewOne(known);
+  old = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  assert.deepEqual(old.progress!.events,[]);
+  assert.equal((await db`select event_key from radar.opportunity_events where card_id=${baselineCard} and not baseline`).length,0);
+  await reviewOne(known,{level:2,proofFor:baselineCard});
+  const upgraded = (await snapshot()).cards.find((row) => row.id === baselineCard)!;
+  const intentNotice = upgraded.progress!.events.find((e) => e.kind === "intent")!;
+  assert.ok(intentNotice.pending);
+  await db`update radar.sources set quarantined=true where id=${feed}`;
+  assert.equal((await ack(intentNotice.key,auth,baselineCard)).statusCode,409);
+  assert.deepEqual((await snapshot()).cards.find((row) => row.id === baselineCard)?.progress?.events,[]);
+  await db`update radar.sources set quarantined=false where id=${feed}`;
+  assert.equal((await ack(intentNotice.key,auth,baselineCard)).statusCode,200);
+  await db`update radar.sources set quarantined=true where id=${feed}`;
+  await db`update radar.sources set quarantined=false where id=${feed}`;
+  assert.equal((await snapshot()).cards.find((row) => row.id === baselineCard)?.progress?.events.find((e) => e.key === intentNotice.key)?.pending,false);
+
+  const persisted = await db`select event_key from radar.opportunity_events order by event_key`;
+  await get(); await get();
+  assert.deepEqual([...(await db`select event_key from radar.opportunity_events order by event_key`)], [...persisted]);
+});
+
+test("本机 Agent opt-in 私有只读会话、窄查询和诊断：跨卡与失权、私密/敏感、无写与独立登录边界",async(t)=>{
+  const {db,dir,cleanup}=await isolated(t);
+  await initialize(db);
+  const {savePage,saveCard,review}=await import("../backend/store.ts");
+  const feed=await addSource(db,{name:"合成公开反馈",kind:"hn",target:"fixture"},false);
+  const denied=await addSource(db,{name:"合成待授权",kind:"rss",target:"https://example.org/feed",authorized:true},false);
+  const stamp=new Date().toISOString();
+  const raw=(id:string,url:string,body:string,person:string)=>({externalId:id,threadId:id,type:"comment" as const,
+    url,title:"合成样本",text:body,authorKey:person,publishedAt:stamp});
+  const batch=await db.begin((tx)=>savePage(tx,feed,"hn",[
+    raw("a","https://news.ycombinator.com/item?id=123","I manually reconcile invoices every Friday and have to check unmatched entries.","private-alias-a"),
+    raw("b","https://news.ycombinator.com/item?id=124","I already paid for this alternative and it works.","private-alias-b"),
+    raw("c","https://example.org/report?x=synthetic-secret","I manually verify every delivery.","private-alias-c"),
+    raw("d","https://example.org/account/settings","My order export fails repeatedly.","private-alias-d"),
+    raw("e","https://example.org/0123456789abcdef1234567890abcdef","I have to fix the reports each week.","private-alias-e"),
+    raw("f","https://news.ycombinator.com/item?id=125","I encountered private token=abc in the report.","private-alias-f"),
+  ],{historical:false}));
+  const invisible=await db.begin((tx)=>savePage(tx,denied,"rss",[raw("hidden","https://example.org/not-shown","I have to reconcile invoices.","private-alias-hidden")],{historical:false}));
+  await db`update radar.sources set approved_at=null where id=${denied}`;
+  const access=randomUUID(),host="127.0.0.1:3078";
+  let generation:string|null=null;
+  const app=privateApi(db,{port:3078,build:dir,access,youtube:false,workerOk:()=>false,agentReadGeneration:()=>generation});
+  cleanup.defer(()=>app.close());
+  const post=(url:string,payload:object,authorization="",origin="http://"+host)=>app.inject({
+    method:"POST",url,payload,headers:{host,authorization,origin,"x-radar":"1","content-type":"application/json"}});
+  const get=(url:string,authorization="",origin?:string)=>app.inject({method:"GET",url,headers:{host,authorization,...(origin?{origin}:{})}});
+  const sign=async(reader=false)=>{
+    const res=await post("/api/login",{access,...(reader?{scope:"reader"}:{})});
+    assert.equal(res.statusCode,200,res.body);
+    return "Bearer "+res.json().session;
+  };
+  const ui=await sign();
+  assert.equal((await post("/api/login",{access,scope:"reader"})).statusCode,403);
+  assert.equal((await get("/api/agent/cards",ui)).statusCode,403);
+  const inserted=await post("/api/evidence",{...raw("manual","https://news.ycombinator.com/item?id=126","原始私有手工笔记：登录码:1234","private-alias-manual"),platform:"hn"},ui);
+  assert.equal(inserted.statusCode,200,inserted.body);
+  const manual=inserted.json().id as number;
+  const fields={title:"token=abc",buyer:"登录码:1234",problem:"每周对账",alternative:"手工",gap:"重复核对",channel:"公开社区",
+    nextStep:"核对一次",stopRule:"已有方案则停止",decision:"watch" as const,rationale:"不允许复制的私有原始日志",reviewOn:null,ratings:{}};
+  const other=await db.begin((tx)=>saveCard(tx,{...fields,title:"其他卡",evidenceIds:[batch.ids.get("b")!]}));
+  const cardId=await db.begin((tx)=>saveCard(tx,{...fields,evidenceIds:[...batch.ids.values(),...invisible.ids.values(),manual]}));
+  const verify=async(id:number,level:1|4,proofFor:number|null)=>{
+    const [row]=await db`select revision from radar.evidence where id=${id}`;
+    await db.begin((tx)=>review(tx,id,{revision:row.revision,kind:"pain",level,cost:level===4,
+      reason:"实际离线人工复核",confirmed:true,proofFor,group:null,resolved:false}));
+  };
+  await verify(batch.ids.get("a")!,1,null);
+  await verify(batch.ids.get("b")!,4,other);
+  generation="epoch1";
+  const reader=await sign(true);
+  assert.equal((await get("/api/workspace",reader)).statusCode,403);
+  assert.equal((await post("/api/logout",{},reader)).statusCode,403);
+  assert.equal((await post("/api/cards",{...fields,evidenceIds:[]},reader)).statusCode,403);
+  assert.equal((await post("/api/demand",{action:"start"},reader)).statusCode,403);
+  assert.equal((await get("/api/agent/cards",reader,"https://outside.example.org")).statusCode,403);
+  assert.equal((await get("/api/agent/cards?limit=999",reader)).statusCode,400);
+  assert.equal((await get("/api/agent/cards?url=https://example.org",reader)).statusCode,400);
+  assert.equal((await get("/api/agent/cards")).statusCode,401);
+  const before=await db`select event_key,acknowledged_at from radar.opportunity_events order by event_key`;
+  const first=await get("/api/agent/cards?limit=1",reader);
+  assert.equal(first.statusCode,200,first.body);
+  const next=first.json().nextAfter;
+  const page=(await get("/api/agent/cards?afterId="+next+"&limit=1",reader)).json();
+  assert.equal(page.items[0].id,cardId);
+  assert.equal(page.items[0].title,null);
+  assert.equal(page.items[0].assessment.highestLevel,1);
+  let after=0;
+  const refs=[];
+  for(let p=0;p<10;p++){
+    const res=await get(`/api/agent/cards/${cardId}/evidence?limit=1&afterId=${after}`,reader);
+    assert.equal(res.statusCode,200,res.body);
+    const value=res.json();
+    refs.push(...value.items);
+    if(value.nextAfter==null)break;
+    after=value.nextAfter;
+  }
+  assert.ok(refs.some((r)=>r.id===batch.ids.get("a")&&r.excerpt));
+  assert.ok(refs.some((r)=>r.id===manual&&r.excerpt===null));
+  assert.ok(refs.some((r)=>r.id===batch.ids.get("f")&&r.excerpt===null));
+  assert.ok(!refs.some((r)=>["b","c","d","e"].some((id)=>r.id===batch.ids.get(id))||r.id===invisible.ids.get("hidden")));
+  assert.doesNotMatch(JSON.stringify(refs),/synthetic-secret|private-alias|原始私有手工笔记|token=abc|登录码:1234|authorKey/);
+  const brief=await get("/api/agent/cards/"+cardId+"/brief",reader);
+  assert.equal(brief.statusCode,200,brief.body);
+  assert.doesNotMatch(brief.body,/token=abc|登录码:1234|不允许复制的私有原始日志|private-alias|实际离线人工复核/);
+  assert.match(brief.body,/最高 E1/);
+  const events=await get("/api/agent/cards/"+cardId+"/changes",reader);
+  assert.equal(events.statusCode,200,events.body);
+  assert.ok(events.json().items.some((r:{kind:string})=>r.kind==="demand"));
+  assert.doesNotMatch(events.body,/eventKey|acknowledgedAt/);
+  const diag=await get("/api/diagnostics",reader);
+  assert.equal(diag.statusCode,200,diag.body);
+  assert.equal(diag.json().workerOnline,false);
+  assert.equal(diag.json().demand.exactEligibleUnprocessed,null);
+  assert.equal(diag.json().model.remoteOnline,null);
+  assert.equal(diag.json().model.supplierCharge,null);
+  assert.doesNotMatch(diag.body,/baseUrl|keyBaseUrl|private-alias|synthetic-secret/);
+  assert.deepEqual([...(await db`select event_key,acknowledged_at from radar.opportunity_events order by event_key`)],[...before]);
+  assert.equal((await get("/api/mcp",reader)).statusCode,403);
+  generation=null;
+  assert.equal((await get("/api/agent/cards",reader)).statusCode,403);
+  generation="epoch2";
+  assert.equal((await get("/api/agent/cards",reader)).statusCode,401);
+  const newer=await sign(true);
+  generation="epoch3";
+  assert.equal((await get("/api/agent/cards",newer)).statusCode,401);
+  const last=await sign(true);
+  for(let i=0;i<9;i++)await sign(true);
+  assert.equal((await get("/api/diagnostics",last)).statusCode,401);
+  assert.equal((await get("/api/workspace",ui)).statusCode,200);
+});
+
+test("整流授权与默认用途、状态提交通知、证据池按需全库筛选及稳定分页",async t=>{
+  const {db,dir,cleanup}=await isolated(t);
+  await initialize(db);
+  const {savePage}=await import("../backend/store.ts");
+  const base={kind:"rss",target:"https://example.org/whole.rss",name:"合成整流",authorized:true,broadIntake:true};
+  const broad=await addSource(db,base,false);
+  const precise=await addSource(db,{...base,target:"https://example.org/filtered.rss",query:"inventory",broadIntake:false},false);
+  const denied=await addSource(db,{...base,target:"https://example.org/denied.rss"},false);
+  await assert.rejects(addSource(db,{...base,broadIntake:false},false),/已存在/);
+  await assert.rejects(addSource(db,{...base,target:"https://example.org/invalid.rss",authorized:false},false),/确认/);
+  const [before]=await db`select broad_intake,enabled,interval_hours from radar.sources where id=${broad}`;
+  assert.deepEqual({...before},{broadIntake:true,enabled:false,intervalHours:0});
+  const oldWhole=await addSource(db,{...base,target:"https://example.org/existing.rss",broadIntake:false,intervalHours:24},false);
+  await db`update radar.sources set enabled=true,next_at=now()+interval '1 day' where id=${oldWhole}`;
+  const now=new Date(Date.now()-86400000).toISOString();
+  const raw=(n:string,title:string)=>({externalId:n,threadId:n,type:"post" as const,url:"https://example.org/"+n,title,text:title,publishedAt:now,authorKey:null});
+  const first=await db.begin(tx=>savePage(tx,broad,"rss",[raw("old","rare 100%_ marker"),...Array.from({length:65},(_,i)=>raw("later"+i,i===0?"ÉDITION · 店铺对账":i===1?"Kilo · 普通手工": "Different raw intake "+i))],{historical:false}));
+  await db.begin(tx=>savePage(tx,precise,"rss",[raw("old","rare 100%_ marker")],{historical:false}));
+  await db.begin(tx=>savePage(tx,denied,"rss",[raw("hidden","rare 100%_ marker hidden")],{historical:false}));
+  await db`update radar.sources set approved_at=null where id=${denied}`;
+  await db`update radar.evidence set discovered_at=now()-interval '3 days' where id=${first.ids.get("old")!}`;
+  const host="127.0.0.1:3078",access=randomUUID();
+  const app=privateApi(db,{port:3078,build:dir,access,youtube:false,workerOk:()=>true,agentReadGeneration:()=>"test"});
+  cleanup.defer(()=>app.close());
+  const login=(scope?:"reader")=>app.inject({method:"POST",url:"/api/login",headers:{host,origin:"http://"+host,"x-radar":"1","content-type":"application/json"},payload:{access,...(scope?{scope}:{})}});
+  const ui="Bearer "+(await login()).json().session,reader="Bearer "+(await login("reader")).json().session;
+  const get=(url:string,authorization=ui)=>app.inject({method:"GET",url,headers:{host,authorization}});
+  assert.equal((await get("/api/workspace/status","")).statusCode,401);
+  assert.equal((await get("/api/pool/context",reader)).statusCode,403);
+  assert.equal((await get("/api/evidence/page",reader)).statusCode,403);
+  const purpose=(id:number,authorization=ui,payload={broadIntake:true,expected:false})=>app.inject({method:"POST",url:"/api/sources/"+id+"/purpose",headers:{host,authorization,origin:"http://"+host,"x-radar":"1","content-type":"application/json"},payload});
+  const saved=(await db`select to_jsonb(s)-'broad_intake' as data from radar.sources s where id=${oldWhole}`)[0].data;
+  assert.equal((await purpose(oldWhole,reader)).statusCode,403);
+  assert.equal((await purpose(precise)).statusCode,409);
+  assert.equal((await purpose(denied)).statusCode,409);
+  assert.equal((await purpose(oldWhole)).statusCode,200);
+  assert.deepEqual((await db`select to_jsonb(s)-'broad_intake' as data from radar.sources s where id=${oldWhole}`)[0].data,saved);
+  assert.equal((await db`select broad_intake from radar.sources where id=${oldWhole}`)[0].broadIntake,true);
+  assert.equal((await purpose(oldWhole)).statusCode,409);
+  assert.equal((await purpose(oldWhole,ui,{broadIntake:false,expected:true})).statusCode,200);
+  const context=(await get("/api/pool/context")).json();
+  assert.equal(context.poolOnly,true);assert.equal(context.poolCount,66);
+  assert.deepEqual(context.evidence,[]);
+  const result=await get("/api/evidence/page?q=100%25_&state=intake&limit=1");
+  assert.equal(result.statusCode,200,result.body);
+  assert.deepEqual(result.json().items.map((x:{id:number})=>x.id),[first.ids.get("old")]);
+  for(const [term,id] of [["édition","later0"],["店铺对账","later0"],["kilo","later1"]]){
+    const unicode=await get("/api/evidence/page?q="+encodeURIComponent(term)+"&limit=2");
+    assert.equal(unicode.statusCode,200,unicode.body);
+    assert.deepEqual(unicode.json().items.map((x:{id:number})=>x.id),[first.ids.get(id)]);
+  }
+  const seen:number[]=[];
+  let cursor:null|string=null;
+  do{
+    const res=await get("/api/evidence/page?state=intake&limit=12"+(cursor?"&cursor="+encodeURIComponent(cursor):""));
+    assert.equal(res.statusCode,200,res.body);
+    const page=res.json();
+    seen.push(...page.items.map((e:{id:number})=>e.id));cursor=page.nextCursor;
+  }while(cursor);
+  assert.equal(seen.length,66);assert.equal(new Set(seen).size,66);
+  const {readEvidencePage,evidencePageQuery}=await import("../backend/evidence-page.ts");
+  // The anchor moves within a batch sharing an exact discovered_at. Keep a
+  // fixed explicit version to reproduce the interval before NOTIFY delivery.
+  const equal=await db`select id from radar.evidence where external_id in ('later2','later3','later4')`;
+  const tie=equal.map(x=>x.id as number);
+  await db`update radar.evidence set discovered_at='2026-12-01T10:00:00.123456Z',
+    published_at=case when id=${tie[0]} then '2026-11-30T00:00:00.222223Z'::timestamptz
+      when id=${tie[1]} then '2026-11-30T00:00:00.222222Z'::timestamptz else null end where id=any(${tie}::int[])`;
+  const query={ids:tie.join(","),limit:"1"};
+  const a=await readEvidencePage(db,evidencePageQuery.parse(query));
+  assert.equal(a.items[0].id,tie[0]);
+  const b=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:a.nextCursor!}));
+  assert.equal(b.items[0].id,tie[1]);
+  const c=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:b.nextCursor!}));
+  assert.equal(c.items[0].id,tie[2]);
+  await db`update radar.evidence set published_at='2026-12-01T00:00:00.444444Z' where id=${tie[1]}`;
+  await assert.rejects(readEvidencePage(db,evidencePageQuery.parse({...query,cursor:b.nextCursor!})),/排序时间已变化/);
+  await db`update radar.evidence set published_at=null,
+    discovered_at=case when id=${tie[0]} then '2026-12-01T10:00:00.123457Z'::timestamptz
+      when id=${tie[1]} then '2026-12-01T10:00:00.123456Z'::timestamptz else '2026-12-01T10:00:00.123455Z'::timestamptz end
+    where id=any(${tie}::int[])`;
+  const exact=await readEvidencePage(db,evidencePageQuery.parse(query));
+  assert.equal(exact.items[0].id,tie[0]);
+  const adjacent=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:exact.nextCursor!}));
+  assert.equal(adjacent.items[0].id,tie[1]);
+  const last=await readEvidencePage(db,evidencePageQuery.parse({...query,cursor:adjacent.nextCursor!}));
+  assert.equal(last.items[0].id,tie[2]);
+  const sample=(await get("/api/evidence/page?limit=1")).json();
+  assert.equal((await get("/api/evidence/page?limit=1&q=changed&cursor="+sample.nextCursor)).statusCode,400);
+  const status=async()=>{const r=await get("/api/workspace/status");assert.equal(r.statusCode,200,r.body);return r.json();};
+  await new Promise(r=>setTimeout(r,50));
+  const start=await status();
+  await db`update radar.sources set state='running' where id=-1`;
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal((await status()).version,start.version);
+  await db.begin(async tx=>{await tx`update radar.sources set state='running' where id=${broad}`;throw new Error("rollback");}).catch(()=>{});
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal((await status()).version,start.version);
+  await db`update radar.sources set state='running' where id=${broad}`;
+  let changed=await status();
+  for(let i=0;i<20&&changed.version===start.version;i++){await new Promise(r=>setTimeout(r,25));changed=await status();}
+  assert.notEqual(changed.version,start.version);assert.equal(changed.working,true);
+  await db`update radar.sources set quarantined=true where id=${broad}`;
+  const visible=(await get("/api/evidence/page?state=intake")).json();
+  assert.deepEqual(visible.items,[]);
+  // The shared lawful original remains accessible via precise origin only.
+  assert.equal((await get("/api/evidence/"+first.ids.get("old"))).statusCode,200);
+  assert.equal((await get("/api/evidence/"+first.ids.get("later0"))).statusCode,404);
+});
+
+test("发现中心独立背景、当前原文单例、人工二例与反证、失权草稿和真实预填授权",async t=>{
+  const {db,dir,cleanup}=await isolated(t);
+  await initialize(db);
+  const {savePage,review}=await import("../backend/store.ts");
+  const {saveMarketPage}=await import("../backend/market-context.ts");
+  const {collectPage}=await import("../backend/collect.ts");
+  const {readDiscoveryOverview}=await import("../backend/discovery-center.ts");
+  const empty=await readDiscoveryOverview(db,false);
+  assert.equal(empty.raw.status,"unavailable");assert.deepEqual(empty.brief.items,[]);
+
+  const target="https://example.org/discovery.rss",contextTarget="https://example.org/market.rss";
+  const broad=await addSource(db,{name:"合成未知场景",kind:"rss",target,authorized:true,broadIntake:true},false);
+  const second=await addSource(db,{name:"第二原文来源",kind:"rss",target:"https://another.example.org/discovery.rss",authorized:true,broadIntake:true},false);
+  const contextBase={name:"合成政策背景",kind:"rss",target:contextTarget,authorized:true,marketContext:true,supplyOnly:true};
+  const context=await addSource(db,contextBase,false);
+  const syndicated=await addSource(db,{...contextBase,target:"https://another.example.org/context.rss"},false);
+  await assert.rejects(addSource(db,{...contextBase,target:"https://example.org/denied.rss",authorized:false},false),/确认/);
+  await assert.rejects(addSource(db,{...contextBase,target:"https://example.org/invalid.rss",supplyOnly:false},false),/背景/);
+  await assert.rejects(addSource(db,{...contextBase,target:"https://example.org/conflict.rss",broadIntake:true},false),/背景|整流/);
+  const stamp=new Date().toISOString();
+  const rss=`<rss><channel><item><guid>article-a</guid><title>Unfamiliar workshop workflow marker</title><link>https://example.org/a</link>
+    <pubDate>${stamp}</pubDate><author>alias-a</author><description>I have to hand-sort pottery samples every week; this takes hours.</description></item>
+    <item><guid>article-b</guid><title>Market change bulletin across workshops</title><link>https://example.org/b</link><pubDate>${stamp}</pubDate><description>Context bulletin illustrates a change.</description></item></channel></rss>`;
+  const fake=async()=>new Response(rss);
+  const sample=await collectPage({kind:"rss",target,query:"",cursor:{}},{fetcher:fake});
+  const before=await db.begin(tx=>savePage(tx,broad,"rss",[{...sample.items[0],kind:"noise",level:0}],{historical:false}));
+  const a=before.ids.get(sample.items[0].externalId)!;
+  let network=0,evidenceRuns=0;
+  const snapshots=()=>db`select (select count(*) from radar.demand_reviews) demand,(select count(*) from radar.product_research) studies,
+    (select count(*) from radar.inquiries) inquiries,(select count(*) from radar.receipts) receipts,(select count(*) from radar.receipt_attempts) attempts`;
+  const host="127.0.0.1:3078",access=randomUUID();
+  let held:Promise<void>|null=null,entered:()=>void=()=>{};
+  const app=privateApi(db,{port:3078,build:dir,access,youtube:false,workerOk:()=>true,agentReadGeneration:()=>"synthetic",
+    clients:{fetcher:async(input)=>{
+      network++;
+      if(String(input).includes("hn.algolia.com")){
+        entered();if(held)await held;
+        return Response.json({nbHits:1,hits:[{objectID:"12345",story_id:123,created_at:stamp,author:"synthetic",comment_text:"synthetic preview should not be exposed"}]});
+      }
+      return new Response(rss);
+    }}});
+  cleanup.defer(()=>app.close());
+  const post=(url:string,payload:object,authorization="")=>app.inject({method:"POST",url,payload,headers:{host,authorization,origin:"http://"+host,"x-radar":"1","content-type":"application/json"}});
+  const ui="Bearer "+(await post("/api/login",{access})).json().session;
+  const reader="Bearer "+(await post("/api/login",{access,scope:"reader"})).json().session;
+  const get=(url:string,authorization=ui)=>app.inject({method:"GET",url,headers:{host,authorization}});
+  assert.equal((await get("/api/discovery/overview","")).statusCode,401);
+  for(const path of ["overview","context","directions","brief"])assert.equal((await get("/api/discovery/"+path,reader)).statusCode,403);
+  const initial=(await get("/api/discovery/overview")).json();
+  assert.equal(initial.raw.status,"unobserved");
+  assert.equal(initial.raw.counts.total,1);
+  assert.ok(initial.brief.items.some((i:{id:number;type:string})=>i.type==="raw"&&i.id===a));
+  const rawView=(await get("/api/evidence/page?state=explore")).json();
+  assert.ok(rawView.items.some((e:{id:number;kind:string})=>e.id===a&&e.kind==="noise"));
+  // Same captured singleton would not enter the old grouped-topic index.
+  assert.ok(!(await dashboard(db,false)).topics?.some(t=>t.ids.includes(a)));
+  await db`insert into radar.source_runs(source_id,started_at,finished_at,outcome) values(${second},now(),now(),'error')`;
+  const incomplete=(await get("/api/discovery/overview")).json();
+  assert.equal(incomplete.raw.status,"incomplete");
+  assert.equal(incomplete.raw.counts.total,1);
+  // Coverage is by actual completion time, including an overlapping batch
+  // that began before the Beijing calendar day.
+  const {beijingMidnight,beijingDate}=await import("@aihot/contracts/time");
+  const midnight=beijingMidnight(beijingDate(new Date()));
+  await db`insert into radar.source_runs(source_id,started_at,finished_at,outcome)
+    values(${broad},${new Date(midnight.getTime()-3600000)},${midnight},'complete')`;
+  const across=(await get("/api/discovery/overview")).json();
+  assert.equal(across.raw.completeSources,1);
+  assert.equal(across.sources.find((s:{id:number})=>s.id===broad).complete,1);
+
+
+
+  const confirm=async(evidenceId:number,kind:"pain"|"counter",person:string,resolved=false)=>{
+    const [r]=await db`select revision from radar.evidence where id=${evidenceId}`;
+    await db.begin(tx=>review(tx,evidenceId,{revision:r.revision,kind,level:kind==="pain"?1:0,cost:false,
+      confirmed:true,proofFor:null,group:null,reason:resolved?"核实免费现成替代的适用性":"已核原文具体任务",person,resolved}));
+  };
+  await confirm(a,"pain","same-a");
+  const beforeContext=await db`select to_jsonb(e) as data from radar.evidence e where id=${a}`;
+  const oldJobs=await snapshots();
+  await setSource(db,context,"sync");
+  assert.equal(await runNext(db,{fetcher:async()=>{network++;return new Response(rss);}},()=>evidenceRuns++),true);
+  assert.equal(evidenceRuns,0);
+  assert.deepEqual([...(await snapshots())],[...oldJobs]);
+  assert.deepEqual([...(await db`select to_jsonb(e) as data from radar.evidence e where id=${a}`)],[...beforeContext]);
+  assert.equal((await db`select count(*)::int n from radar.market_context_items where source_id=${context}`)[0].n,2);
+  const fromContextToRaw=await db.begin(tx=>savePage(tx,broad,"rss",[sample.items[1]],{historical:false}));
+  const [original]=await db`select supply_locked from radar.evidence where id=${fromContextToRaw.ids.get(sample.items[1].externalId)!}`;
+  assert.equal(original.supplyLocked,false);
+  await db.begin(tx=>saveMarketPage(tx,syndicated,[{...sample.items[0],url:"https://another.example.org/reprint",externalId:"reprint"},{...sample.items[0],externalId:"same-canonical"}],false));
+  const contextPage=(await get("/api/discovery/context")).json();
+  const merged=contextPage.items.find((i:{title:string})=>i.title===sample.items[0].title);
+  assert.ok(merged);
+  assert.equal(merged.observations,3);assert.equal(merged.urls,2);assert.equal(merged.sourceCount,2);
+  assert.equal((await get("/api/discovery/overview")).json().context.completeSources,1);
+  const full=await dashboard(db,false);
+  assert.ok(full.sourceQuality!.periods.every(p=>p.sources.every(s=>s.sourceId!==context&&s.sourceId!==syndicated)));
+  assert.match(full.report,/市场背景覆盖（非买家证据）/);
+
+  const created=await post("/api/discovery/directions",{title:"Sensitive old anchor marker",query:"old-query-marker",evidenceId:a},ui);
+  assert.equal(created.statusCode,200,created.body);
+  const direction=created.json().id;
+  const list=async()=>{const r=await get("/api/discovery/directions");assert.equal(r.statusCode,200,r.body);return r.json().items.find((d:{id:number})=>d.id===direction);};
+  let item=await list();assert.equal(item.assessment.independentCases,1);
+  const secondItems=await db.begin(tx=>savePage(tx,second,"rss",[
+    {externalId:"second-case",threadId:"second-case",type:"post",url:"https://another.example.org/second",title:"Other actual task",text:"We label ceramics again at every weekly batch.",authorKey:"different",publishedAt:stamp},
+    {externalId:"free-alternative",threadId:"free-alternative",type:"post",url:"https://another.example.org/free",title:"Free built-in workaround",text:"A free built-in workflow can handle this.",authorKey:"other",publishedAt:stamp},
+  ],{historical:false}));
+  const b=secondItems.ids.get("second-case")!,c=secondItems.ids.get("free-alternative")!;
+  await confirm(b,"pain","same-b");
+  await confirm(c,"counter","other",true);
+  async function mutate(payload:object){
+    const r=await post("/api/discovery/directions/"+direction,{version:item.version,...payload},ui);
+    assert.equal(r.statusCode,200,r.body);item=await list();
+  }
+  await mutate({action:"link",evidenceId:b});
+  assert.equal(item.assessment.independentCases,2);
+  await mutate({action:"link",evidenceId:c});
+  assert.equal(item.assessment.freeAlternatives,1);
+  assert.equal((await db`select count(*)::int n from radar.cards`)[0].n,0);
+  const guard={id:direction,version:item.version};
+  const draft=await get("/api/discovery/directions/"+direction+"/prefill?version="+guard.version);
+  assert.equal(draft.statusCode,200,draft.body);assert.equal(draft.json().query,"old-query-marker");
+  const beforeExternal=network;
+  await db`update radar.sources set approved_at=null where id=${broad}`;
+  item=await list();assert.equal(item.title,null);assert.equal(item.query,null);assert.equal(item.evidence.length,2);assert.equal(item.needsFreshText,true);
+  assert.doesNotMatch((await get("/api/discovery/overview")).body,/Sensitive old anchor marker|old-query-marker/);
+  assert.equal((await get("/api/discovery/directions/"+direction+"/prefill?version="+guard.version)).statusCode,409);
+  const draftSource={kind:"hn",name:"Guarded precise",target:"ordinary search",directionGuard:guard};
+  assert.equal((await post("/api/sources/preview",draftSource,ui)).statusCode,409);
+  assert.equal((await post("/api/sources",draftSource,ui)).statusCode,409);
+  assert.equal(network,beforeExternal);
+  await mutate({action:"detachUnavailable"});assert.equal(item.title,null);
+  await mutate({action:"link",evidenceId:b});assert.equal(item.title,null);
+  await mutate({action:"update",title:"Fresh task hypothesis",query:"new task wording",freshText:true});
+  assert.equal(item.title,"Fresh task hypothesis");assert.equal(item.assessment.independentCases,1);
+  const afterGuard={id:direction,version:item.version};
+  const configured=await post("/api/sources",{...draftSource,target:"new task wording",directionGuard:afterGuard},ui);
+  assert.equal(configured.statusCode,200,configured.body);
+  assert.equal((await db`select enabled from radar.sources where id=${configured.json().id}`)[0].enabled,false);
+  assert.equal(network,beforeExternal);
+  // An explicitly approved request already in flight is not retried, but
+  // its result must not return after source permission was revoked.
+  let release=()=>{};
+  held=new Promise<void>(r=>{release=r;});
+  const started=new Promise<void>(r=>{entered=r;});
+  const preview=post("/api/sources/preview",{...draftSource,target:"new task wording",directionGuard:afterGuard},ui);
+  let timeout:ReturnType<typeof setTimeout>|undefined;
+  try{
+    await Promise.race([started,new Promise<never>((_r,reject)=>{timeout=setTimeout(()=>reject(new Error("guarded preview did not start")),2000);})]);
+    await db`update radar.sources set approved_at=null where id=${second}`;
+  }finally{clearTimeout(timeout);release();}
+  const stale=await preview;
+  assert.equal(stale.statusCode,409,stale.body);
+  assert.equal(stale.json().items,undefined);
+  assert.doesNotMatch(stale.body,/synthetic preview should not be exposed/);
+  assert.equal(network,beforeExternal+1);
+  await db`update radar.sources set approved_at=null where id=${context}`;
+  const remaining=(await get("/api/discovery/context")).json().items;
+  assert.ok(remaining.every((r:{references:{sourceId:number}[]})=>r.references.every(ref=>ref.sourceId!==context)));
+  const brief=await get("/api/discovery/brief");
+  assert.equal(brief.statusCode,200,brief.body);assert.doesNotMatch(brief.body,/Sensitive old anchor marker|old-query-marker/);
 });

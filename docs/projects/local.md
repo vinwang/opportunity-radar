@@ -21,6 +21,16 @@
 
 **登录自启**：这台 Mac 已安装用户级登录项 `~/Library/LaunchAgents/local.opportunity-radar.plist`。登录后由 launchd 启动 3170；程序异常退出时按系统策略重新启动。无需常开浏览器，不能在关机时运行。运行 `npm run radar -- status` 检查，`npm run radar -- stop` 正常停止，`npm run radar` 重新启动。永久关闭登录自启时先停止，再执行 `npm run radar -- login-off`。重新安装用 `npm run radar -- login-on`（先停止；仅支持具有 PostgreSQL 17 的 macOS，当前配置使用 Apple Silicon Homebrew 路径）。迁移目录或移除当前 Node 版本前先移除登录项。移除登录项不删除数据库，不等于暂停订阅。
 
+## 私有 Agent 只读入口与诊断
+
+`npm run radar -- status --diagnostic` 从既有私有控制套接字读取当前聚合状态，不自动启动。Agent stdio MCP 默认关闭，需本人显式配置启用文件和可信客户端，不对外监听或修改原新闻 MCP。[完整使用与安全边界](private-agent.md)。
+
+## 信源质量与离线需求判断
+
+在「机会库 → 机会详情 → 需求样本对照」切换最近/此前完整 7 或 30 天；今天单列，覆盖不齐、历史回灌或标签不足不算增长。机会事件时间线保留实际决策与启用后的核实/关联变化，「今日雷达 → 重要变化」可确认已读，不对外发送、不自动调整决策。
+
+在「信源管理 → 信源质量」切换 7/30 天，按实际记录的采集批次、请求预留、首次关联与人工核实证据复查来源；历史失败率和没有记录的费用不可推算。[固定需求评估、口径与操作](quality.md)。`npm run radar:eval-demand` 不访问模型或数据库；默认只是合成挑战集，供人工提供真实标签与明确实际输出后离线对照。
+
 ## 模型选择与费用
 
 在[今日雷达](http://127.0.0.1:3170/#radar)点 **AI 设置 · 本机**。默认 Qwen 免费离线推理，网络采集及自主调查仍会访问公开网站。仅看设置不产生费用。不要在聊天、网页表单、命令行参数里填密钥。
@@ -231,3 +241,19 @@ npm run radar -- stop    # 仅停止雷达进程、worker 和专用库
 - 若页面打不开，先检查 `status` 和 [健康检查](http://127.0.0.1:3170/api/health)，再检查私有目录里的 `runtime.log`、`postgres.log`。不要强行杀占端口的其他程序。手动重启前确保已保存表单。
 - 备份在 `runtime/backups/`，是私有 `pg_dump -Fc` 文件，不包含登录码、YouTube 密钥、Reddit 配置或 X 输入文件。恢复需在另一个新建空实例中用 `pg_restore --exit-on-error` 指向其私有 socket、端口标识 55492、库与角色 `opportunity_radar`，先核对记录、权限与原始引用，再决定是否切换；不要覆盖在用库或使用 `--clean`。恢复到新实例前检查来源自动读取设置，未经许可不启用联网。
 - 这是**本地单用户版**，不适用于外网部署、多租户或远程团队登录。用户自己的电脑和数据库备份仍需妥善保管。
+
+## Dot 云端 Linux 隔离验收（显式命令，与用户 Mac 分开）
+
+原本机 Unix socket / 3170 入口及 macOS 登录项不变。若 Linux 沙箱禁止 AF_UNIX、但允许 IPv4 loopback TCP，可在**全新独立的代码目录**使用：
+
+```sh
+npm run radar:cloud -- --isolated-loopback start
+npm run radar:cloud -- --isolated-loopback status
+npm run radar:cloud -- --isolated-loopback diagnostic
+npm run radar:cloud -- --isolated-loopback backup
+npm run radar:cloud -- --isolated-loopback stop
+```
+
+这是隔离验收环境，不是线上自动采集服务或原电脑的升级。需要 Linux、Node 24、PostgreSQL 17 和现有锁文件依赖；仅绑定 `127.0.0.1:3170`，用独立 `.data/opportunity-radar/cloud-runtime/`（0700），独立 PG17 `127.0.0.1:55493`、每实例随机标识和两套 SCRAM 口令（0600），不开放 Unix socket 或外部网络，不复制原运行区、数据库、登录码、模型或私有密钥。新登录码是该目录的 `登录码.txt`（0600），不发到聊天或命令输出。此模式在任何 TCP 模型密钥查找前拒绝，且明确阻止真实预览/采集、定时开启、AI 和自动调查；实际后台、私有API、数据库、迁移和工作台正常运行。仍支持登录、正常本机文件/公开原文的获准手工导入、核对与保存；没有真实源码/许可的来源以未观察/未知标注。使用本人有权处理的内容，不把空试验库当真实市场。**不得公开映射本机端口、复制真实服务的密钥或替换用户原数据库。**
+
+启动及停止先核对专用目录、随机实例、进程启动标识、PID 所属用户/监听端口和真实数据库身份，失败时不杀其他进程或自动重建。若发现另一个命令未结束或身份不符，停止新操作并检查自己的私有日志；中断留下的锁/数据不可盲目删除。停止应同时验证专用 HTTP 进程和 PG 退出；备份保存到本实例私有目录。不直接把旧版本程序指向已经迁移到 0019 且使用市场背景的新库：回退应恢复**升级前备份至另一全新独立库**，保留失败的新库供核对。该流程对现有用户 Mac 运行没有影响。

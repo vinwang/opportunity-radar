@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { existingSource, sourceFromLink, targetFromLink } from "../source-input.ts";
 import { trialStats } from "../trial.ts";
-import { canSchedule, isScheduled, scheduleHours, sourceGroup } from "../schedule.ts";
+import { canSchedule, isScheduled, scheduleHours, sourceGroup, discoveryPresets,contextPresets } from "../schedule.ts";
 import "./sources.css";
 import { connectorKinds, permissionNotice, type Source, type OnlineKind } from "../types.ts";
 import { api, Icon, local, Modal, platforms, stateLabel, Segment, Empty, type Workspace } from "./shared.tsx";
@@ -254,6 +254,48 @@ type Preview = {
   }[];
 };
 
+function DiscoveryDirectory({w,details=false}:{w:Workspace;details?:boolean}) {
+  const broad=w.d.sources.filter(s=>!s.archived&&sourceGroup(s)==="broad");
+  const whole=broad.filter(s=>s.broadIntake);
+  return <section className="callout">
+    <div className="line"><div className="grow"><h2>先发现，再验证</h2><p>广域 {broad.length} 个已配置、{broad.filter(isScheduled).length} 个定时、{broad.filter(s=>s.lastSuccess&&!s.quarantined&&!s.needsApproval&&s.state!=="blocked").length} 个有可用完整记录；其中无关键词整流 {whole.length} 个。未采集不代表没有需求。</p></div>
+    {details?<button className="btn" onClick={()=>w.go("sources","catalog")}>添加广域入口</button>:null}</div>
+    <div className="line"><button className="btn" onClick={()=>w.go("pool","intake")}>查看整流原始线索</button><button className="text" onClick={()=>w.go("pool","explore")}>查看全部广域原文</button></div>
+    <p>整流不按产品、行业或关键词删除原始条目。来源当前窗口有限；新闻、发布、热度和供给不等于亲历需求或付款。核实后再精准追踪。</p>
+    {!details&&<><h3>广域候选目录</h3><p className="muted">候选入口尚未在本次验证可达性及许可。先核对、预览再添加；不会自动开启。问答/社区候选跨工作及生活场景，不是必须逐个选行业的分类。</p>
+      <div className="catalog">{discoveryPresets.map(p=>{
+        const found=existingSource(w.d.sources,p.kind,p.target,"");
+        return <button key={p.target} onClick={()=>found?w.go("sources","id:"+found.id):w.show({type:"source",platform:p.kind,target:p.target,broadIntake:p.whole})}>
+          <div><b>{p.name}</b><small>{p.scope} · {found?found.archived?"已归档":sourceGroup(found)==="broad"?"已配置广域":"已有精准/供给订阅（保持原用途）":p.whole?"整流 · 未配置":"行为/社区取样 · 未配置"}</small></div>
+          <span>{found?"查看":"预览配置"}</span>
+        </button>;
+      })}</div>
+      <p className="muted">资讯类 RSS 可作为背景/供给监控单独添加，并选择「仅跟踪供给」；不要把榜单或新闻标题计为买家。未获准的平台仍使用原授权或手工导入路径。</p></>}
+  </section>;
+}
+
+export function MarketContextDirectory({w}:{w:Workspace}){
+  return <section className="panel catalog-panel">
+    <h2>市场背景候选 · 独立供给锁</h2>
+    <p>新闻、政策、产品更新和热点只说明背景或注意力，不是需求、买家或者订单。以下是官方说明/候选订阅，实际可读及许可待核；默认不启用。</p>
+    <div className="catalog">{contextPresets.map(p=>{
+      const existing=p.target?existingSource(w.d.sources,"rss",p.target,""):undefined;
+      return <div className="context-preset" key={p.name}>
+        <b>{p.name}</b><small>{p.scope}</small>
+        <a href={p.docs} target="_blank" rel="noreferrer">官方 RSS 说明 <Icon name="link" size={14}/></a>
+        <button className="btn" onClick={()=>existing?w.go("sources","id:"+existing.id):w.show({type:"source",platform:"rss",target:p.target,marketContext:true})}>
+          {existing?existing.marketContext?"查看已配置":"已有订阅 · 查看原用途":p.target?"填写候选订阅":"复制官方地址后填写"}
+        </button>
+      </div>;
+    })}</div>
+    <div className="line">
+      <button className="btn" onClick={()=>w.show({type:"source",platform:"rss",marketContext:true})}>自行填写获准 RSS</button>
+      <button className="btn" onClick={()=>w.show({type:"source",platform:"json",marketContext:true})}>配置获准 JSON 热榜</button>
+    </div>
+    <small>JSON 仅限自有或明确获准的可公开 HTTPS 列表，沿原字段映射、安全校验和上限；不预设第三方聚合接口、付费搜索或凭据。</small>
+  </section>;
+}
+
 export function SourceDirectory({ w }: { w: Workspace }) {
   const [search, setSearch] = useState("");
   const term = search.trim();
@@ -298,6 +340,7 @@ export function SourceDirectory({ w }: { w: Workspace }) {
   );
   return (
     <section className="panel catalog-panel">
+      {!term && <><DiscoveryDirectory w={w}/><MarketContextDirectory w={w}/></>}
       <label className="input-icon">
         <Icon name="search" />
         <input
@@ -397,11 +440,17 @@ export function SourceAdd({
   initial,
   template,
   targetHint,
+  broadHint,
+  marketHint,
+  directionGuard,
 }: {
   w: Workspace;
   initial?: string;
   template?: number;
   targetHint?: string;
+  broadHint?: boolean;
+  marketHint?: boolean;
+  directionGuard?:{id:number;version:number};
 }) {
   const old = w.d.sources.find((s) => s.id === template);
   const selected = old?.kind ?? initial;
@@ -418,10 +467,31 @@ export function SourceAdd({
     ),
     [dns, setDns] = useState(false),
     [authorized, allow] = useState(false);
-  const [supply, mode] = useState(old?.supplyOnly ?? kind === "html");
+  const [supply, mode] = useState(old?.supplyOnly ?? (!!marketHint||kind === "html"));
+  const [marketContext,setMarketContext]=useState(old?.marketContext??(!!marketHint&&["rss","json"].includes(kind)));
+  const [broadIntake,setBroadIntake]=useState(old?.broadIntake??(kind==="rss"&&!!broadHint));
   const [busy, loading] = useState(false),
     [failure, fail] = useState(""),
     [result, display] = useState<Preview>();
+  const [guardAlive,setGuardAlive]=useState(!directionGuard);
+  const [guardError,setGuardError]=useState("");
+  const guardValid=useRef(!directionGuard);
+  useEffect(()=>{
+    if(!directionGuard)return;
+    const controller=new AbortController();
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    async function check(){
+      try{
+        await api("discovery/directions/"+directionGuard!.id+"/prefill?version="+directionGuard!.version,undefined,controller.signal);
+        if(!controller.signal.aborted){guardValid.current=true;setGuardAlive(true);timer=setTimeout(()=>void check(),10000);}
+      }catch(e){
+        if(!controller.signal.aborted){guardValid.current=false;setGuardAlive(false);setTarget("");setName("");filter("");display(undefined);setGuardError((e as Error).message);}
+      }
+    }
+    void check();
+    return()=>{controller.abort();clearTimeout(timer);};
+  },[directionGuard?.id,directionGuard?.version]);
+
   const preset = info[kind],
     fixed = kind === "network" || kind === "explore" || (kind === "github" && target.includes("#"));
   const web = ["rss", "json", "html"].includes(kind),
@@ -462,12 +532,15 @@ export function SourceAdd({
     target: target.trim(),
     query: fixed ? "" : query.trim(),
     supplyOnly: !discovery && (lockedSupply || supply),
+    broadIntake:kind==="rss"&&broadIntake&&!marketContext&&!supply&&!query.trim(),
+    marketContext:marketContext&&["rss","json"].includes(kind),
+    directionGuard,
     authorized: !!permission && authorized,
     allowPublicDns: dnsChoice && dns,
   };
   const duplicate = target.trim() ? existingSource(w.d.sources, kind, payload.target, payload.query) : undefined;
   const canRead =
-    ready && !!payload.target && (!permission || authorized) && (!mapping || kind !== "html" || !!payload.query);
+    guardAlive && ready && !!payload.target && (!permission || authorized) && (!mapping || kind !== "html" || !!payload.query);
   const clear = () => {
     pickHours(0);
     display(undefined);
@@ -480,7 +553,8 @@ export function SourceAdd({
     setName("");
     setTarget(preset.target);
     filter(preset.query ?? "");
-    mode(mapping || kind === "producthunt");
+    mode(marketContext||mapping || kind === "producthunt");
+    setBroadIntake(false);
   };
   const change = (next: OnlineKind, focus?: string) => {
     const sample = info[next];
@@ -491,6 +565,7 @@ export function SourceAdd({
     setDns(false);
     allow(false);
     mode(next === "html");
+    setBroadIntake(false);setMarketContext(false);
     clear();
   };
   const alternative =
@@ -499,12 +574,21 @@ export function SourceAdd({
         免密钥查看引用 {platformsToFollow[provider]} 的外部讨论 <Icon name="right" size={14} />
       </button>
     ) : null;
+  async function checkGuardAfterFailure(){
+    if(!directionGuard)return;
+    try{await api("discovery/directions/"+directionGuard.id+"/prefill?version="+directionGuard.version);}
+    catch(e){
+      guardValid.current=false;setGuardAlive(false);setTarget("");setName("");filter("");display(undefined);setGuardError((e as Error).message);
+    }
+  }
   const preview = async () => {
     clear();
     loading(true);
     try {
-      display(await api<Preview>("sources/preview", payload));
+      const preview=await api<Preview>("sources/preview",payload);
+      if(guardValid.current)display(preview);
     } catch (e) {
+      await checkGuardAfterFailure();
       fail((e as Error).message);
     } finally {
       loading(false);
@@ -522,6 +606,7 @@ export function SourceAdd({
     try {
       ({ id } = await api<{ id: number }>("sources", { ...payload, intervalHours: start ? hours : 0 }));
     } catch (e) {
+      await checkGuardAfterFailure();
       fail((e as Error).message + " 如已保存，请返回我的信源核对。");
       loading(false);
       return;
@@ -529,8 +614,8 @@ export function SourceAdd({
     let message = "已添加「" + payload.name + "」，暂未采集，默认手动更新。";
     if (start) {
       try {
-        await api("sources/" + id, { action: "sync" });
-        message = "已添加，正在采集。完成后可到证据池查看。";
+        await api("sources/" + id, { action: "sync",directionGuard });
+        message = payload.marketContext?"已添加，正在采集。完成后可到发现中心查看背景。":"已添加，正在采集。完成后可到证据池查看。";
       } catch {
         message = "已添加，尚未确认采集状态。请查看这个信源，不必重复添加。";
       }
@@ -553,6 +638,8 @@ export function SourceAdd({
           if (canRead && !busy && !duplicate) void (result ? save(true) : preview());
         }}
       >
+        {directionGuard&&<div className="callout"><p>这是待验证方向的可编辑 HN 草稿。只有你点击预览/添加后才检查与读取；不会自动发出请求。原依据变化则需重新打开草稿。</p>
+          {guardError&&<p role="alert" className="error">{guardError}</p>}</div>}
         {!ready ? (
           <section className="callout">
             <b>
@@ -661,6 +748,14 @@ export function SourceAdd({
                   )}
                 </label>
 
+                {["rss","json"].includes(kind)&&<label className="check confirm">
+                  <input type="checkbox" checked={marketContext} disabled={busy} onChange={e=>{setMarketContext(e.target.checked);if(e.target.checked){mode(true);setBroadIntake(false);}clear();}}/>
+                  <span>市场背景（供给锁定）：政策、新闻、榜单、产品发布等单独保存，绝不计入需求证据、付款或自动研究。</span>
+                </label>}
+                {kind==="rss"&&!marketContext && <label className="check">
+                  <input type="checkbox" checked={broadIntake} disabled={busy} onChange={e=>{setBroadIntake(e.target.checked);if(e.target.checked){filter("");mode(false);}clear();}}/>
+                  <span>整流发现：不设关键词，浏览此公开订阅当前窗口的全部原始条目（不代表已核需求）。只限获准的非供给 RSS。</span>
+                </label>}
                 {alternative && ["x", "redditfeed"].includes(kind) && alternative}
                 {reviews && (
                   <label>
@@ -721,7 +816,7 @@ export function SourceAdd({
                         maxLength={80}
                       />
                     </label>
-                    {!mapping && !fixed && (
+                    {!mapping && !fixed && !broadIntake && (
                       <label>
                         {kind === "github" ? "工单关键词" : "本地再筛选"}（可选）
                         <input
@@ -740,9 +835,9 @@ export function SourceAdd({
                       <label className="check">
                         <input
                           type="checkbox"
-                          disabled={busy || lockedSupply}
-                          checked={supply || lockedSupply}
-                          onChange={(e) => mode(e.target.checked)}
+                          disabled={busy || lockedSupply || marketContext}
+                          checked={supply || lockedSupply || marketContext}
+                          onChange={(e) => {mode(e.target.checked);if(e.target.checked)setBroadIntake(false);clear();}}
                         />
                         仅跟踪供给与变化，不判断为买家
                       </label>
@@ -856,7 +951,7 @@ export function SourceAdd({
                 <small>
                   {hours
                     ? "立即采集一次，以后" + frequency(hours) + "更新，直到你暂停。此信源不受已有试跑截止时间限制。"
-                    : "添加后采集一次，结果进入证据池。不会自动加入机会库。"}
+                    : marketContext?"添加后采集一次，结果进入发现中心市场背景，不启动模型或加入机会库。":"添加后采集一次，结果进入证据池。不会自动加入机会库。"}
                 </small>
               </>
             )}
@@ -912,10 +1007,22 @@ function Feed({ w, s, selected }: { w: Workspace; s: Source; selected: boolean }
   const [saving, busy] = useState(false),
     [error, fail] = useState("");
   const [reset, ask] = useState(false);
+  const [purpose,setPurpose]=useState(false);
   const [consent, allow] = useState(false);
   const trial = !!s.trialEndsAt && Date.parse(s.trialEndsAt) > Date.parse(w.d.generatedAt);
   const active = s.state === "running" || s.state === "queued";
   const cooldown = !!s.blockedUntil && Date.parse(s.blockedUntil) > Date.now();
+  const purposeEligible=s.kind==="rss"&&!s.query&&!s.supplyOnly&&!s.archived&&!s.quarantined&&!s.needsApproval&&s.state!=="blocked";
+  async function confirmPurpose(){
+    busy(true);fail("");
+    try{
+      await api("sources/"+s.id+"/purpose",{broadIntake:!s.broadIntake,expected:!!s.broadIntake});
+      setPurpose(false);
+      await w.done("已调整信源用途，原频率、历史和权限不变，未启动采集");
+    }catch(e){fail((e as Error).message);}
+    finally{busy(false);}
+  }
+
   async function act(action: "sync" | "pause" | "configure" | "reset" | "archive" | "restore", hours?: number) {
     busy(true);
     fail("");
@@ -955,14 +1062,14 @@ function Feed({ w, s, selected }: { w: Workspace; s: Source; selected: boolean }
             {trial && s.enabled ? " · 试跑中" : isScheduled(s) ? " · " + frequency(s.intervalHours) : ""}
           </small>
         </span>
-        <span className="source-total">{s.total} 条</span>
+        <span className="source-total">{s.total} {s.marketContext?"条背景":"条"}</span>
         <span className={"chip " + s.state}>{stateLabel(s)}</span>
         <Icon name="right" size={16} />
       </summary>
       <div className="feed">
         <div className="feed-stats">
           {[
-            ["收录", s.total],
+            [s.marketContext?"背景观察":"收录", s.total],
             ["新增 / 变更", s.lastNew + " / " + s.lastChanged],
             ["今日请求", s.requests + " / " + s.requestLimit],
             ["上次完整同步", local(s.lastSuccess)],
@@ -977,7 +1084,8 @@ function Feed({ w, s, selected }: { w: Workspace; s: Source; selected: boolean }
           {s.trialEndsAt && s.state === "ok" && s.message === "已完成"
             ? "同步正常"
             : s.message || "准备就绪，首次采集建立历史基线。"}
-          {s.supplyOnly ? " · 供给监测" : ""}
+          {s.marketContext?" · 市场背景（不计需求）":s.supplyOnly ? " · 供给监测" : ""}
+          {s.broadIntake ? " · 整流发现" : ""}
           {s.trialEndsAt ? " · 已完成 " + (s.trialRuns ?? 0) + " 轮" : ""}
           {cooldown ? " · 可重试时间 " + local(s.blockedUntil) : s.nextAt ? " · 下次 " + local(s.nextAt) : ""}
         </p>
@@ -986,6 +1094,12 @@ function Feed({ w, s, selected }: { w: Workspace; s: Source; selected: boolean }
             {error}
           </p>
         )}
+        {purposeEligible&&<section className="callout">
+          <div className="line"><small className="grow">当前用途：{s.broadIntake?"整流发现（无关键词）":"精准追踪（无关键词 RSS）"}</small>
+            <button type="button" className="text" disabled={saving||active} onClick={()=>setPurpose(!purpose)}>{s.broadIntake?"改回精准追踪":"设为整流发现"}</button></div>
+          {purpose&&<><p>仅改变信源的归组与浏览用途，保留原编号、网址、许可、全部历史、启用状态与采集频率。不触发采集或重新核实旧条目。一般新闻、榜单和发布应保留供给/背景口径。</p>
+            <div className="line"><button className="btn" disabled={saving} onClick={()=>setPurpose(false)}>取消</button><button className="btn primary" disabled={saving||active} onClick={()=>void confirmPurpose()}>确认调整用途</button></div></>}
+        </section>}
         {s.needsApproval && !s.archived && (
           <label className="check confirm">
             <input type="checkbox" checked={consent} onChange={(e) => allow(e.target.checked)} />
@@ -1016,8 +1130,8 @@ function Feed({ w, s, selected }: { w: Workspace; s: Source; selected: boolean }
             <small>改为定期更新后，新任务可触发匿名补查，每批最多 1 项。</small>
           )}
           {s.total > 0 && !s.quarantined && (
-            <button className="text" onClick={() => w.go("pool", "source:" + s.id)}>
-              查看反馈
+            <button className="text" onClick={() => s.marketContext?w.go("discovery","context:"+s.id):w.go("pool", "source:" + s.id)}>
+              {s.marketContext?"查看背景":"查看反馈"}
             </button>
           )}
           <span className="spacer" />
@@ -1103,6 +1217,7 @@ function SourceGroup({ w, group, feeds, id }: { w: Workspace; group: Group; feed
   const collecting = feeds.some((s) => s.state === "queued" || s.state === "running");
   const next = feeds.flatMap((s) => (s.enabled && s.nextAt ? [s.nextAt] : [])).sort()[0];
   const ids = new Set(feeds.map((s) => s.id));
+  const backgroundTotal=feeds.filter(s=>s.marketContext).reduce((n,s)=>n+s.total,0);
   const total = w.d.evidence.filter(
     (e) => !e.withdrawn && (e.sourceIds ?? [e.sourceId]).some((n) => ids.has(n)),
   ).length;
@@ -1149,8 +1264,8 @@ function SourceGroup({ w, group, feeds, id }: { w: Workspace; group: Group; feed
             </b>
           </span>
           <span>
-            <small>去重收录</small>
-            <b>{total} 条</b>
+            <small>证据去重收录</small>
+            <b>{total} 条</b>{backgroundTotal>0&&<small>背景观察 {backgroundTotal} 条（来源合计）</small>}
           </span>
           <span>
             <small>下次采集</small>
@@ -1205,8 +1320,8 @@ function SourceGroup({ w, group, feeds, id }: { w: Workspace; group: Group; feed
           {starting && (
             <p className="muted">
               采集会按信源配置向相应平台发送请求和检索词。
-              {group.key === "broad" && "发现新方向时，还可能向 GitHub 和 Hacker News 发送通用任务词补查。"}
-              {w.d.business?.ai?.provider === "openai" ? (
+              {group.key === "broad" && "已有行为/问答探索发现新方向时，仍可能按原规则向 GitHub 和 Hacker News 补查通用任务词；整流 RSS 仅按原订阅读取。"}
+              {review.entries.every(s=>s.marketContext)?"仅市场背景，采集不会启动需求初筛、模型研究或调查。":w.d.business?.ai?.provider === "openai" ? (
                 <>
                   自动分析会将脱敏短摘发送至 <code>{w.d.business.ai.baseUrl}</code>，可能产生 API 费用。
                 </>
@@ -1249,6 +1364,74 @@ function SourceGroup({ w, group, feeds, id }: { w: Workspace; group: Group; feed
   );
 }
 
+function qualityRate(numerator: number, denominator: number, rate: number | null) {
+  return rate == null ? `${numerator}/${denominator} · 未知` : `${numerator}/${denominator} · ${(rate * 100).toFixed(1)}%`;
+}
+
+function SourceQualityView({ w }: { w: Workspace }) {
+  const [days, setDays] = useState<7 | 30>(7);
+  const p = w.d.sourceQuality?.periods.find((x) => x.days === days);
+  if (!p) return <Empty title="暂无信源质量记录">升级后才记录完整批次结局；历史失败情况未知。</Empty>;
+  const feeds = new Map(w.d.sources.map((s) => [s.id, s]));
+  return (
+    <section className="panel quality-panel">
+      <div className="line quality-title">
+        <h2>信源质量 · 只读复盘</h2>
+        <Segment active={String(days)} items={{ 7: "近 7 天", 30: "近 30 天" }} onChange={(v) => setDays(v === "30" ? 30 : 7)} />
+      </div>
+      <p className="tip">北京时间 {local(p.start)} 至 {local(p.end)}（含今天至当前时刻）。来源范围和建议不自动改变采集周期。市场背景另看发现中心，不参与需求质量评分。</p>
+      <div className="line quality-summary">
+        <div><b>{p.uniqueEvidence}</b><small>本期已知日期的关联证据（跨源按库内证据 ID 去重）</small></div>
+        <div><b>{p.uniqueFirstCollected}</b><small>其中可归属首收录（含历史回灌）</small></div>
+      </div>
+      <p className="tip">批次率只用新日志中的已结束批次；旧成功活动仅有下限，历史失败和原定采集次数未知。请求是预留次数，不是已发请求或费用。证据按该订阅当前关联建立时间，旧关联日期未知；当前修订的人工确认不等于历史时点的评价。跨源重叠不能相加当作独立买家。</p>
+      {p.sources.length ? (
+        <div className="quality-table-wrap">
+          <table className="quality-table">
+            <thead><tr><th scope="col">信源</th><th scope="col">实际采集批次</th><th scope="col">请求预留</th><th scope="col">本期关联证据</th><th scope="col">人工核实与价值</th><th scope="col">复盘建议</th></tr></thead>
+            <tbody>{p.sources.map((s) => {
+              const f = feeds.get(s.sourceId);
+              const e = s.evidence;
+              if (!f) return null;
+              return (
+                <tr key={s.sourceId}>
+                  <th scope="row">{f.name}<small>{f.archived ? "已归档" : f.quarantined ? "已隔离" : f.needsApproval ? "待授权" : stateLabel(f)}</small></th>
+                  <td>
+                    <strong>{qualityRate(s.complete, s.finishedRuns, s.completeRate)} 完整</strong>
+                    <small>已记录 {s.loggedRuns} 批 · {s.recordedDays}/{days} 天有观察</small>
+                    <small>部分 {s.partial} · 失败 {s.error} · 受阻 {s.blocked} · 限额 {s.limited} · 中断 {s.interrupted} · 在途 {s.running}</small>
+                    <small>{s.fullWindowTracked ? "批次日志始于窗口前（不代表连续覆盖）" : "历史总批次未知"}{s.trackedFrom ? " · 起记 " + local(s.trackedFrom) : ""}</small>
+                    <small>旧成功活动 {s.legacyComplete}（非总批次）</small>
+                  </td>
+                  <td>
+                    <strong>{s.requestReservations} 次记录</strong>
+                    <small>确认未发 {s.notSent} · 保留/中断 {s.uncertainRequests}</small>
+                    <small>实发及费用未核</small>
+                  </td>
+                  <td>{e ? <>
+                    <strong>{e.observed} 条去重关联</strong>
+                    <small>首收录 {e.firstCollected}：净新 {e.fresh} · 回灌 {e.historical} · 原文时间待核 {e.firstTimeUnknown}</small>
+                    <small>其他首收录重叠 {e.overlap} · 首收录归属未知 {e.unknownFirstSource}</small>
+                    <small>旧关联时间未知 {e.undatedAssociations}（不纳入本期）</small>
+                  </> : "权限不足 · 未纳入"}</td>
+                  <td>{e ? <>
+                    <strong>当前已确认（本期关联） {qualityRate(e.reviewed, e.observed, e.reviewRate)}</strong>
+                    <small>已确认可区分痛点 {qualityRate(e.pain, e.reviewed, e.painRate)} · {e.authors} 个作者标识 / {e.threads} 个讨论</small>
+                    <small>同一已保存卡片有不同标识/讨论的第二例候选 {e.secondCase}/{e.pain}{e.pain ? " 条" : " · 未知"}</small>
+                    <small>愿付/询价 E2 {e.intent} · 自述已有支出 E3 {e.priorSpend} · 本方案试点付款 E4 {e.pilotPaid} · 已核反例 {e.counter}{e.reviewed ? "" : "（未人工确认）"}</small>
+                  </> : "未知"}</td>
+                  <td>{s.suggestion}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        </div>
+      ) : <Empty title="还没有可采集信源">手工导入不计作采集覆盖。</Empty>}
+      <p className="tip">E2 只是付款意愿；E3 是同任务实际支出自述，E4 是本方案付款，经人工核实并绑定原机会才计入。第二例候选要求同卡片的不同作者标识、讨论、链接和正文；可来自既有已核证据，跨平台是不是同一个人仍未知。未核标签、成本和人工时间不推算。</p>
+    </section>
+  );
+}
+
 export function Sources({ w, initial }: { w: Workspace; initial: string }) {
   const trial = trialStats(w.d);
   const id = initial.startsWith("id:") ? Number(initial.slice(3)) : 0;
@@ -1269,7 +1452,7 @@ export function Sources({ w, initial }: { w: Workspace; initial: string }) {
       <div className="line section-title">
         <Segment
           active={mode}
-          items={{ active: "我的信源", archive: "已归档" }}
+          items={{ active: "我的信源", archive: "已归档", quality: "信源质量" }}
           onChange={(v) => {
             set(v);
             toggle(false);
@@ -1282,6 +1465,8 @@ export function Sources({ w, initial }: { w: Workspace; initial: string }) {
           </button>
         )}
       </div>
+      {mode === "quality" ? <SourceQualityView w={w} /> : <>
+      {mode==="active"&&<DiscoveryDirectory w={w} details/>}
       {mode === "active" && trial && !trial.ended && (
         <section className="trial-panel panel">
           <div>
@@ -1348,6 +1533,7 @@ export function Sources({ w, initial }: { w: Workspace; initial: string }) {
           48 小时试跑已结束 · 查看复采记录 <Icon name="right" size={14} />
         </button>
       )}
+      </>}
     </>
   );
 }

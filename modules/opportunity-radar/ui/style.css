@@ -2479,3 +2479,25 @@ pre,
     background: white;
   }
 }
+
+.opportunity-notices .notice-row { padding: 10px 0; border-top: 1px solid var(--line); align-items: center; gap: 12px; }
+.opportunity-notices .notice-row strong, .opportunity-notices .notice-row small { display: block; }
+.opportunity-notices .notice-row .card-open { min-width: 0; text-align: left; }
+.opportunity-notices .notice-row .btn { flex-shrink: 0; }
+.opportunity-trend .line { flex-wrap: wrap; margin: 12px 0; }
+.opportunity-trend .quality-table-wrap { overflow-x: auto; }
+.opportunity-trend .trend-table { width: 100%; border-collapse: collapse; text-align: left; }
+.opportunity-trend .trend-table th, .opportunity-trend .trend-table td { padding: 8px; border-bottom: 1px solid var(--line); }
+
+/* Private discovery workspace uses existing panels and controls. */
+.discovery-lanes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.discovery-lanes > div { border:1px solid var(--line); border-radius:12px; padding:12px; }
+.discovery-item,.discovery-brief,.discover-raw-row { border-top:1px solid var(--line); padding:13px 0; }
+.discovery-brief small,.discover-raw-row small { display:block; }
+.discovery-ref { padding:5px 0; align-items:flex-start; }
+.discovery-ref .grow { text-align:left; white-space:normal; }
+.context-preset { display:flex; flex-direction:column; min-width:0; padding:12px; border:1px solid var(--line); border-radius:12px; gap:5px; }
+.context-preset button { align-self:flex-start; }
+.discovery-item p,.discovery-brief p { overflow-wrap:anywhere; }
+@media (max-width: 1100px) { .top-inner nav button { padding-inline:6px; } }
+@media (max-width: 700px) { .discovery-lanes { grid-template-columns:1fr; } .top-inner nav button { padding:0; } }

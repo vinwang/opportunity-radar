@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import { beijingDate, addDays, beijingMidnight } from "@aihot/contracts/time";
 import { dbOptions } from "../scripts/db.ts";
-import { permissionNotice } from "../types.ts";
+import { connectorKinds, permissionNotice } from "../types.ts";
 import type { Card, Dashboard, DecisionLog, Evidence, Opportunity, Source } from "../types.ts";
 import { assess, classify, releaseNotice, suggestGroup } from "./judge.ts";
 import { alias, onlyThisTask, Problem, validLink, type CardInput, type Inbound, type ReviewInput } from "./schema.ts";
@@ -16,6 +16,8 @@ import { renderReport } from "./report.ts";
 import { aiSettings, aiAvailable, researchModel } from "./ai.ts";
 import { applyDemand } from "./demand-worker.ts";
 import { attachInquiries } from "./inquiry-view.ts";
+import { sourceQuality } from "./source-quality.ts";
+import { attachOpportunityProgress, initializeOpportunityBaselines, lockOpportunityMutations, recordOpportunityBaseline, recordOpportunityChange } from "./card-followup.ts";
 
 export type Tx = postgres.TransactionSql;
 export type Db = postgres.Sql;
@@ -26,9 +28,14 @@ export function connect(dir: string): Db {
   return postgres({ ...dbOptions(dir), onnotice: () => {}, transform: { column: { from: postgres.toCamel } } });
 }
 
-export async function initialize(db: Db) {
+export async function initialize(db: Db,cloud?:{cluster:string;port:number}) {
   await db.begin(async (tx) => {
-    const [own] = await tx`select current_database()='opportunity_radar' and current_user='opportunity_radar'
+    if(cloud&&(!/^radar_cloud_[a-f0-9]{20}$/.test(cloud.cluster)||!Number.isInteger(cloud.port)||cloud.port<49152||cloud.port>65535))
+      throw new Error("云端专用实例标识无效");
+    const [own] = cloud?await tx`select current_database()='opportunity_radar' and current_user='opportunity_radar'
+      and inet_server_addr()='127.0.0.1'::inet and inet_server_port()=${cloud.port} and current_setting('cluster_name')=${cloud.cluster}
+      and exists(select 1 from pg_roles where rolname=current_user and not rolsuper) as ok`:
+      await tx`select current_database()='opportunity_radar' and current_user='opportunity_radar'
       and inet_server_addr() is null and current_setting('cluster_name')='opportunity_radar' as ok`;
     if (!own.ok) throw new Error("非专用数据库，已停止");
     await tx`select pg_advisory_xact_lock(5831074)`;
@@ -79,6 +86,36 @@ export async function initialize(db: Db) {
       and attname='base_url' and not attisdropped) as installed`;
     if (!compatible.installed)
       await tx.unsafe(await readFile(new URL("../db/0012_compatible.sql", import.meta.url), "utf8")).simple();
+    const [runs] = await tx`select to_regclass('radar.source_runs') is not null as installed`;
+    if (!runs.installed)
+      await tx.unsafe(await readFile(new URL("../db/0013_source_runs.sql", import.meta.url), "utf8")).simple();
+    const [originSeen] = await tx`select exists(select 1 from pg_attribute where attrelid='radar.origins'::regclass
+      and attname='first_seen_at' and not attisdropped) as installed`;
+    if (!originSeen.installed)
+      await tx.unsafe(await readFile(new URL("../db/0014_origin_seen.sql", import.meta.url), "utf8")).simple();
+    const [qualityComments] = await tx`select obj_description('radar.source_runs'::regclass,'pg_class') is not null
+      and not exists(select 1 from pg_attribute where attrelid='radar.source_runs'::regclass and attnum>0 and not attisdropped
+        and col_description(attrelid,attnum) is null)
+      and exists(select 1 from pg_attribute where attrelid='radar.origins'::regclass and attname='first_seen_at' and not attisdropped
+        and col_description(attrelid,attnum) is not null) as installed`;
+    if (!qualityComments.installed)
+      await tx.unsafe(await readFile(new URL("../db/0015_quality_comments.sql", import.meta.url), "utf8")).simple();
+    const [opportunityEvents] = await tx`select to_regclass('radar.opportunity_events') is not null as installed`;
+    if (!opportunityEvents.installed) {
+      await tx.unsafe(await readFile(new URL("../db/0016_opportunity_events.sql", import.meta.url), "utf8")).simple();
+      await initializeOpportunityBaselines(tx);
+    }
+    const [broadIntake] = await tx`select exists(select 1 from pg_attribute where attrelid='radar.sources'::regclass
+      and attname='broad_intake' and not attisdropped) as installed`;
+    if (!broadIntake.installed)
+      await tx.unsafe(await readFile(new URL("../db/0017_broad_intake.sql", import.meta.url), "utf8")).simple();
+    const [workspaceNotice] = await tx`select to_regprocedure('radar.notice_workspace_change()') is not null as installed`;
+    if (!workspaceNotice.installed)
+      await tx.unsafe(await readFile(new URL("../db/0018_workspace_notice.sql", import.meta.url), "utf8")).simple();
+    const [discoveryCenter]=await tx`select to_regclass('radar.discovery_directions') is not null as installed`;
+    if(!discoveryCenter.installed)
+      await tx.unsafe(await readFile(new URL("../db/0019_discovery_center.sql",import.meta.url),"utf8")).simple();
+
   });
 }
 
@@ -93,16 +130,19 @@ export function availableEvidence(q: Query) {
     and substring(e.external_id from 17) = concat(':', split_part(e.url,'/',3), '-topic-',substring(e.url from '/([0-9]+)/?$')))`;
 }
 
+const permissionRequiredKinds=connectorKinds.filter(k=>!!permissionNotice(k));
 export async function sources(q: Query): Promise<Source[]> {
   const rows =
     await q`select s.id,s.name,s.kind,(s.approved_at is not null) as approved,s.target,s.query,s.state,s.enabled,s.last_success,s.last_attempt,s.next_at,
-    s.interval_hours,s.trial_ends_at,s.allow_public_dns,s.supply_only,s.archived,s.message,s.last_new,s.last_changed,s.checkpoint,s.blocked_until,s.quarantined,
+    s.interval_hours,s.trial_ends_at,s.allow_public_dns,s.supply_only,s.broad_intake,s.market_context,s.archived,s.message,s.last_new,s.last_changed,s.checkpoint,s.blocked_until,s.quarantined,
     (select count(*)::int from radar.activity a where a.source_id=s.id and a.event='complete'
       and a.occurred_at>=s.trial_ends_at-interval '48 hours' and a.occurred_at<s.trial_ends_at) as trial_runs,
     (select min(a.occurred_at) from radar.activity a where a.source_id=s.id and a.event='complete'
       and a.occurred_at>=s.trial_ends_at-interval '48 hours' and a.occurred_at<s.trial_ends_at) as trial_first_at,
-    (select count(*)::int from radar.origins o join radar.evidence e on e.id=o.evidence_id
-      where o.source_id=s.id and ${availableEvidence(q)} and not s.quarantined and (s.kind<>'manual' or e.manual)) as total,
+    (case when s.market_context then (select count(*)::int from radar.market_context_items m where m.source_id=s.id and not m.withdrawn
+      and not s.quarantined and s.state<>'blocked' and s.approved_at is not null)
+    else (select count(*)::int from radar.origins o join radar.evidence e on e.id=o.evidence_id
+      where o.source_id=s.id and ${availableEvidence(q)} and not s.quarantined and s.state<>'blocked' and (s.kind<>all(${permissionRequiredKinds}::text[]) or s.approved_at is not null) and (s.kind<>'manual' or e.manual)) end) as total,
     (select count(*)::int from radar.requests r where r.source_id=s.id and created_at>=date_trunc('day',now(),'Asia/Shanghai')) requests
     from radar.sources s order by s.id`;
   return rows.map(
@@ -122,7 +162,7 @@ export async function sources(q: Query): Promise<Source[]> {
 }
 
 // A blocked feed is not public evidence. Reappear only after a successful complete recheck.
-export async function evidenceList(q: Query, ids?: number[]): Promise<Evidence[]> {
+export async function evidenceList(q: Query, ids?: number[], allowedOrigins?: number[]): Promise<Evidence[]> {
   const rows =
     await q`select e.id,e.platform,e.first_source_id,e.mentioned_urls,e.external_id,e.thread_id,e.type,e.url,e.title,e.body as text,e.author_key,
     e.published_at,e.discovered_at,e.updated_at,e.seen_at,e.historical,e.withdrawn,e.resolved,e.revision,e.kind,e.level,
@@ -131,7 +171,9 @@ export async function evidenceList(q: Query, ids?: number[]): Promise<Evidence[]
     from radar.evidence e join lateral(
       select array_agg(s.id order by s.id) ids,string_agg(s.name,'、' order by s.id) name
       from radar.origins o join radar.sources s on s.id=o.source_id
-      where o.evidence_id=e.id and (s.kind='manual' and e.manual or s.kind<>'manual' and not s.quarantined)
+      where o.evidence_id=e.id and (s.kind='manual' and e.manual or s.kind<>'manual' and not s.quarantined and s.state<>'blocked'
+          and (s.kind<>all(${permissionRequiredKinds}::text[]) or s.approved_at is not null))
+        ${allowedOrigins ? q`and s.id=any(${allowedOrigins}::int[])` : q``}
     ) origin on origin.ids is not null
     where ${availableEvidence(q)} ${ids ? q`and e.id in ${ids.length ? q(ids) : q`(-1)`}` : q``}
     order by e.discovered_at desc,e.published_at desc nulls last,e.id desc`;
@@ -186,6 +228,9 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
       Setting[]
     >`select product_key,domain,reason,ratings,risks,version from radar.product_settings`;
     const blocked = new Set(settings.filter((s) => s.reason === "dismiss" || s.risks.length).map((s) => s.productKey));
+    const totalLinks = new Map<number, number>();
+    for (const link of links) totalLinks.set(link.cardId, (totalLinks.get(link.cardId) ?? 0) + 1);
+    await attachOpportunityProgress(q, cards, evidence, feeds, blocked, now, totalLinks);
     const ranked = cards
       .filter(
         (c) =>
@@ -234,7 +279,9 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
     const activity = await q`select event,source_id,evidence_id,occurred_at from radar.activity
       where occurred_at>=${beijingMidnight(coverage[0].date)} and occurred_at<=${now}`;
     const once = new Set<string>();
+    const backgroundIds=new Set(feeds.filter(s=>s.marketContext).map(s=>s.id));
     for (const v of activity) {
+      if(v.event==="complete"&&backgroundIds.has(v.sourceId))continue;
       if (v.evidenceId && !byId.has(v.evidenceId)) continue;
       const d = days.get(day(v.occurredAt));
       const key = [d?.date, v.event, v.evidenceId ?? v.sourceId].join("/");
@@ -258,6 +305,7 @@ export async function dashboard(db: Db, youtubeConfigured: boolean, now = new Da
       where day between ${coverage[0].date} and ${today} order by day desc`;
     const data = {
       coverage,
+      sourceQuality: await sourceQuality(q, feeds.filter(s=>!s.marketContext), evidence, cards, now),
       changes,
       reviews,
       generatedAt: now.toISOString(),
@@ -415,7 +463,7 @@ export async function savePage(
     ids.set(raw.externalId, itemId);
     if (raw.detach) await tx`delete from radar.origins where source_id=${sourceId} and evidence_id=${itemId}`;
     else
-      await tx`insert into radar.origins (source_id,evidence_id) values(${sourceId},${itemId}) on conflict do nothing`;
+      await tx`insert into radar.origins (source_id,evidence_id,first_seen_at) values(${sourceId},${itemId},now()) on conflict do nothing`;
   }
   return { added, changed, ids, revised };
 }
@@ -449,8 +497,10 @@ export async function withdraw(tx: Tx, id: number, revision?: number) {
 }
 
 export async function review(tx: Tx, id: number, input: ReviewInput) {
+  await lockOpportunityMutations(tx);
   const [current] = await tx`select supply_locked from radar.evidence where id=${id} and not withdrawn for update`;
-  if (!current || !(await evidenceList(tx, [id])).length) throw notCurrent();
+  const [previous] = await evidenceList(tx, [id]);
+  if (!current || !previous) throw notCurrent();
   if (current.supplyLocked && input.kind === "pain") throw new Problem("该来源为供给监测，不可当作买家反馈");
   const proof = input.confirmed && input.level >= 2 ? input.proofFor : null;
   if (proof && !(await tx`select 1 from radar.links where evidence_id=${id} and card_id=${proof} for share`).length)
@@ -465,10 +515,16 @@ export async function review(tx: Tx, id: number, input: ReviewInput) {
   if (input.kind === "pain" && !input.resolved)
     await tx`update radar.demand_reviews set revision=revision+1
       where evidence_id=${id} and revision=${input.revision} and state='ready' and vote->>'kind' in ('pain','repeat')`;
-  if (input.confirmed) await tx`insert into radar.activity(event,evidence_id) values('review',${id})`;
+  if (input.confirmed) {
+    await tx`insert into radar.activity(event,evidence_id) values('review',${id})`;
+    await recordOpportunityChange(tx, id, previous);
+  }
 }
 
 export async function saveCard(tx: Tx, input: CardInput, id?: number, productKey?: string) {
+  await lockOpportunityMutations(tx);
+  const existing = id != null;
+  let oldLinks = new Set<number>();
   const { evidenceIds, version, ...c } = input;
   if (evidenceIds.length) {
     const available = await evidenceList(tx, evidenceIds);
@@ -496,6 +552,7 @@ export async function saveCard(tx: Tx, input: CardInput, id?: number, productKey
     if (!updated.length) throw notCurrent();
     // During a permission outage hidden links must survive editing the visible part of a card.
     const linked = await tx`select evidence_id from radar.links where card_id=${id}`;
+    oldLinks = new Set(linked.map((l) => l.evidenceId));
     const removed = (
       await evidenceList(
         tx,
@@ -518,6 +575,14 @@ export async function saveCard(tx: Tx, input: CardInput, id?: number, productKey
     await tx`insert into radar.links(card_id,evidence_id)
     select ${id}, e.id from radar.evidence e where e.id=any(${evidenceIds}::int[]) and ${availableEvidence(tx)} on conflict do nothing`;
   const evidence = await evidenceList(tx, evidenceIds);
+  if (existing) {
+    const added = evidence.filter((e) => !oldLinks.has(e.id) && e.confirmed).sort((a,b) => a.id - b.id);
+    const later = new Set(added.map((e) => e.id));
+    for (const item of added) {
+      later.delete(item.id);
+      await recordOpportunityChange(tx, item.id, null, id, later);
+    }
+  } else await recordOpportunityBaseline(tx,id!);
   const { score, level, unknown } = assess(
     { id, ...c, updatedAt: new Date().toISOString() } as Opportunity,
     evidence.map((e) => onlyThisTask(e, id!)),

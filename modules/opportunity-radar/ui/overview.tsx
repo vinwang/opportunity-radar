@@ -1,3 +1,4 @@
+import { OpportunityNotices } from "./followup.tsx";
 import { useEffect, useId, useState } from "react";
 import { beijingDate } from "@aihot/contracts/time";
 import type { EvidenceKind } from "../types.ts";
@@ -128,7 +129,7 @@ export function Today({ w, view }: { w: Workspace; view: string }) {
   const scheduled = d.sources.filter(isScheduled);
   const next = scheduled.flatMap((s) => (s.nextAt ? [s.nextAt] : [])).sort()[0];
   const due = d.cards.filter((c) => !["paused", "dropped"].includes(c.decision) && c.reviewOn && c.reviewOn <= today);
-  const feeds = d.sources.filter((s) => s.kind !== "manual" && !s.archived);
+  const feeds = d.sources.filter((s) => s.kind !== "manual" && !s.archived && !s.marketContext);
   const ok = feeds.filter(
     (s) =>
       s.enabled &&
@@ -157,6 +158,8 @@ export function Today({ w, view }: { w: Workspace; view: string }) {
   const recall = d.evidence.filter(checkAgain);
   return (
     <>
+      <section className="panel line"><div className="grow"><b>发现中心</b><small>先浏览真实原文和市场背景，再选方向验证。</small></div><button className="btn" onClick={()=>go("discovery")}>查看今日发现 <Icon name="right" size={15}/></button></section>
+      <OpportunityNotices w={w} />
       {d.business ? (
         <ProductBoard w={w} view={view} figure={<Lens />} />
       ) : (
@@ -489,7 +492,16 @@ function ReviewDays({ w }: { w: Workspace }) {
 export function Reports({ w }: { w: Workspace }) {
   const [period, choose] = useState("day"),
     [weekly, load] = useState(""),
+    [dailyBrief,setDailyBrief]=useState(""),
     [error, fail] = useState("");
+  useEffect(()=>{
+    if(period!=="day")return;
+    const controller=new AbortController();
+    setDailyBrief("");
+    void api<string>("discovery/brief",undefined,controller.signal).then(brief=>{if(!controller.signal.aborted)setDailyBrief(brief);})
+      .catch(()=>{if(!controller.signal.aborted)setDailyBrief("\n## 发现中心今日简报\n暂未读取成功，不代表没有待核方向。\n");});
+    return()=>controller.abort();
+  },[period,w.d.workspaceVersion,w.pageRefresh]);
   useEffect(() => {
     if (period === "day") return;
     let disposed = false;
@@ -506,7 +518,7 @@ export function Reports({ w }: { w: Workspace }) {
       disposed = true;
     };
   }, [period, w.d.generatedAt]);
-  const report = period === "day" ? w.d.report : weekly;
+  const report = period === "day" ? w.d.report+(dailyBrief||"\n## 发现中心今日简报\n正在读取…\n") : weekly;
   const download = () => {
     const url = URL.createObjectURL(new Blob([report], { type: "text/markdown;charset=utf-8" }));
     const a = document.createElement("a");
@@ -521,9 +533,10 @@ export function Reports({ w }: { w: Workspace }) {
       <ReviewDays w={w} />
       <section className="panel print-panel">
         <div className="line">
+          <button className="text" onClick={()=>w.go("discovery")}>发现中心今日简报 <Icon name="right" size={14}/></button>
           <Segment items={{ day: "今日日报", week: "近七天" }} active={period} onChange={choose} />
           <span className="spacer" />
-          <button className="btn" disabled={!report} onClick={download}>
+          <button className="btn" disabled={!report||(period==="day"&&!dailyBrief)} onClick={download}>
             <Icon name="download" />
             导出 Markdown
           </button>

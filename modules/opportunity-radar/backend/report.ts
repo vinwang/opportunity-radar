@@ -50,6 +50,7 @@ export function renderReport(
     | "changes"
     | "topics"
     | "coverage"
+    | "sourceQuality"
     | "reviews"
     | "business"
   >,
@@ -71,7 +72,8 @@ export function renderReport(
   const fresh = found.filter((e) => !e.historical && e.publishedAt && Date.parse(e.publishedAt) <= now).length;
   const trial = trialStats(data);
   const { selected, due, picks } = dailySelection({ ...data, evidence: [...evidence.values()] }, trial?.followups);
-  const sources = data.sources.filter((s) => s.kind !== "manual" && !s.archived);
+  const sources = data.sources.filter((s) => s.kind !== "manual" && !s.archived && !s.marketContext);
+  const contextSources=data.sources.filter(s=>s.marketContext&&!s.archived);
   const success = sources.filter(
     (s) => s.enabled && !s.quarantined && s.state === "ok" && within(s.lastSuccess) && !s.checkpoint,
   ).length;
@@ -240,6 +242,23 @@ export function renderReport(
     );
   }
 
+  if(contextSources.length){
+    const permitted=contextSources.filter(s=>!s.quarantined&&!s.needsApproval&&s.state!=="blocked");
+    const completed=permitted.filter(s=>within(s.lastSuccess)&&!s.checkpoint&&s.state==="ok");
+    lines.push("","## 市场背景覆盖（非买家证据）","",
+      `已配置 ${contextSources.length}，当前允许 ${permitted.length}，本期成功且当前完整 ${completed.length}；背景条目不计入净新需求、付款、机会评分或上述需求覆盖。完整背景与不完整批次见发现中心。`);
+  }
+
+  const quality = data.sourceQuality?.periods.find((p) => p.days === 7);
+  if (quality) {
+    const tracked = quality.sources.filter((s) => s.loggedRuns > 0).length;
+    const completed = quality.sources.reduce((n, s) => n + s.complete, 0);
+    const finished = quality.sources.reduce((n, s) => n + s.finishedRuns, 0);
+    lines.push("", "近 7 天信源质量（私有）：",
+      `新日志已结束批次完整 ${completed}/${finished}${finished ? "" : "（未知）"}，${tracked}/${quality.sources.length} 个来源有新批次记录。旧总批次与失败率未知；未覆盖不代表需求少。`,
+      `本期已知日期的首关联证据跨源去重 ${quality.uniqueEvidence} 条，可归属首收录 ${quality.uniqueFirstCollected} 条（含回灌）；关联不代表新增买家。逐来源已核证据、重叠与请求预留见信源质量页。`);
+  }
+
   const changes = (data.changes ?? []).filter((v) => within(v.changedAt) && evidence.has(v.evidenceId)).slice(0, 5);
   if (changes.length) {
     lines.push("", "## 供给变化（不是买家付款）", "");
@@ -327,4 +346,17 @@ export function renderReport(
     }
   }
   return lines.join("\n") + "\n";
+}
+
+
+// Private quick brief uses current evidence IDs and fixed verification actions,
+// not original user identities, raw titles, or external executable instructions.
+export function renderDiscoveryBrief(data:{start:string|null;end:string|null;raw:{status:string;completeSources:number;configured:number};context:{status:string;completeSources:number;configured:number};
+  brief:{items:{type:string;id:number;reason:string;historical:boolean;publishedAt:string|null}[];readingTargetMinutes:number}}){
+  const labels:Record<string,string>={observed:"有限窗口有完整批次",partial:"部分完成",incomplete:"未完整",unobserved:"尚无完整记录",unavailable:"无可读来源"};
+  return ["","## 发现中心 · 今日≤5项私有核对（10分钟目标）","",
+    `广域 ${labels[data.raw.status]??"未知"}（完整 ${data.raw.completeSources}/配置 ${data.raw.configured}）；背景 ${labels[data.context.status]??"未知"}（完整 ${data.context.completeSources}/配置 ${data.context.configured}）。背景不计入需求。`,
+    ...(data.brief.items.length?data.brief.items.map(i=>`- ${i.type==="direction"?"人工方向":"规则线索"} #${i.id}：${plain(i.reason,120)}${i.historical?"（回灌）":i.type==="raw"&&!i.publishedAt?"（原文时间待核）":""}`):
+      ["本次未选出具体核对事项，不代表没有市场需求；请检查实际来源覆盖。"]),
+    "在本机发现中心按编号核对当前原文与证伪条件。未发送外部消息、未启动调查；以上不是验证结论。",""].join("\n");
 }

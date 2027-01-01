@@ -8,6 +8,8 @@ export { limitScope, limitUntil, rememberLimit } from "./limits.ts";
 import { recoverInquiries, runInquiry, autoInvestigate } from "./inquiry-worker.ts";
 import type { ExplorePage } from "./explore.ts";
 import { Problem, sourceSchema } from "./schema.ts";
+import { currentDirectionDraft } from "./discovery-center.ts";
+import { saveMarketPage } from "./market-context.ts";
 import { permissionNotice } from "../types.ts";
 import { recoverStudies, runStudy, queueTopStudies } from "./research-worker.ts";
 import { recoverDemand, runDemand, startDemand } from "./demand-worker.ts";
@@ -42,6 +44,7 @@ export async function readSource(s: FetchSource, opts: Collectors, beforeRequest
 type Feed = FetchSource & {
   id: number;
   supplyOnly: boolean;
+  marketContext: boolean;
   lastSuccess: Date | null;
   intervalHours: number;
   approvedAt: Date | null;
@@ -51,8 +54,13 @@ export const MAX_PAGES = 8;
 
 export function checkedSource(body: unknown, allowYoutube: boolean, allowReddit = false) {
   const s = sourceSchema.parse(body);
+  if(s.directionGuard&&(s.kind!=="hn"||s.supplyOnly||s.marketContext||s.broadIntake))throw new Problem("该方向预填仅用于可编辑的 HN 精准追踪");
   const error = validateSource(s.kind, s.target, s.query);
   if (error) throw new Problem(error);
+  if(s.marketContext&&(!["rss","json"].includes(s.kind)||!s.supplyOnly||s.broadIntake))
+    throw new Problem("市场背景仅限明确供给锁定、获准的 RSS 或 JSON，不作为需求证据");
+  if (s.broadIntake && (s.kind !== "rss" || s.query || s.supplyOnly))
+    throw new Problem("整流发现仅限无关键词、非供给专用的获准 RSS");
   if (s.supplyOnly && (s.kind === "explore" || s.kind === "network"))
     throw new Problem("广域探索只读取任务反馈，不支持仅跟踪供给");
   if (s.kind === "youtube" && !allowYoutube) throw new Problem("未配置独立 YouTube 密钥。可以改用授权导入。");
@@ -74,12 +82,28 @@ export function checkedSource(body: unknown, allowYoutube: boolean, allowReddit 
 
 export async function addSource(db: Db | Tx, body: unknown, allowYoutube: boolean, allowReddit = false) {
   const s = checkedSource(body, allowYoutube, allowReddit);
+  const insert=async(q:Db|Tx)=>{
+    if(s.directionGuard)await currentDirectionDraft(q,s.directionGuard);
   const [row] =
-    await db`insert into radar.sources(name,kind,target,query,interval_hours,supply_only,allow_public_dns,approved_at)
-    values(${s.name},${s.kind},${s.target},${s.query},${s.intervalHours},${s.supplyOnly},${s.allowPublicDns},${s.needsConsent ? new Date() : null})
+    await q`insert into radar.sources(name,kind,target,query,interval_hours,supply_only,broad_intake,market_context,allow_public_dns,approved_at)
+    values(${s.name},${s.kind},${s.target},${s.query},${s.intervalHours},${s.supplyOnly},${s.broadIntake},${s.marketContext},${s.allowPublicDns},${s.needsConsent ? new Date() : null})
     on conflict do nothing returning id`;
   if (!row) throw new Problem("此订阅已存在，请在原信源上继续", 409);
   return row.id as number;
+  };
+  return s.directionGuard&&"begin" in db?db.begin((tx)=>insert(tx)):insert(db);
+}
+
+// Existing whole-feed subscriptions need not be cloned or re-scheduled.
+export function setSourcePurpose(db:Db,id:number,broadIntake:boolean,expected:boolean) {
+  return db.begin(async tx=>{
+    const [s]=await tx`select kind,query,supply_only,broad_intake,archived,quarantined,approved_at,state from radar.sources where id=${id} for update`;
+    if(!s||s.kind!=="rss"||s.query||s.supplyOnly||s.archived||s.quarantined||!s.approvedAt||["blocked","running","queued"].includes(s.state))
+      throw new Problem("仅可调整当前已获准、无关键词、非供给的有效 RSS；采集结束后再操作",409);
+    if(s.broadIntake!==expected)throw new Problem("信源用途已变化，请刷新核对",409);
+    if(s.broadIntake!==broadIntake)await tx`update radar.sources set broad_intake=${broadIntake} where id=${id}`;
+    return {ok:true};
+  });
 }
 
 export async function setSource(
@@ -167,7 +191,7 @@ export function startTrial(db: Db, ids: number[]) {
     await tx`select pg_advisory_xact_lock(83491593)`;
     const [active] = await tx`select id from radar.sources where trial_ends_at>now() limit 1`;
     if (active) throw new Problem("当前有试跑正在进行，不重复启动或延长", 409);
-    const feeds = await tx`select id,kind,approved_at,interval_hours,archived,state,quarantined
+    const feeds = await tx`select id,kind,approved_at,interval_hours,archived,state,quarantined,market_context
       from radar.sources where id in ${tx(ids)} order by id for update`;
     if (
       !ids.length ||
@@ -175,6 +199,7 @@ export function startTrial(db: Db, ids: number[]) {
       feeds.some(
         (s) =>
           s.kind === "manual" ||
+          s.marketContext ||
           s.archived ||
           s.quarantined ||
           s.intervalHours ||
@@ -182,7 +207,7 @@ export function startTrial(db: Db, ids: number[]) {
           !["ok", "idle", "partial"].includes(s.state),
       )
     )
-      throw new Problem("仅接受有读取许可、未归档、未在运行的手动来源", 409);
+      throw new Problem("仅接受有读取许可、未归档、未在运行的手动需求/供给来源，市场背景另行同步", 409);
     const rows = await tx`update radar.sources set enabled=true,trial_ends_at=now()+interval '48 hours',
       next_at=now(), message='已开启 48 小时试跑，等待首次读取'
       where id in ${tx(ids)} returning trial_ends_at`;
@@ -227,20 +252,29 @@ async function releaseExpired(q: Db | Tx) {
     where state='queued' and trial_ends_at<=now()`;
 }
 
-export async function runNext(db: Db, opts: Collectors = {}) {
-  const [feed] = await db<Feed[]>`update radar.sources set state='running',last_attempt=now(),message='正在读取',
+export async function runNext(db: Db, opts: Collectors = {}, onEvidenceRun?:()=>void) {
+  const claimed = await db.begin(async (tx) => {
+    const [feed] = await tx<(Feed & { lastAttempt: Date })[]>`update radar.sources set state='running',last_attempt=now(),message='正在读取',
       last_new=0,last_changed=0,next_at=null where id=(
     select id from radar.sources where not archived and enabled and kind<>'manual' and (state='queued' or
       (state not in ('running','blocked') and (interval_hours>0 or trial_ends_at>now()) and next_at<=now()))
       and (trial_ends_at is null or trial_ends_at>now())
       and (blocked_until is null or blocked_until<=now())
     order by (state='queued') desc,last_attempt nulls first,id for update skip locked limit 1)
-    returning id,kind,target,query,cursor,last_success,interval_hours,supply_only,allow_public_dns,approved_at,trial_ends_at`;
-  if (!feed) {
+    returning id,kind,target,query,cursor,last_success,last_attempt,interval_hours,supply_only,market_context,allow_public_dns,approved_at,trial_ends_at`;
+    if (!feed) return;
+    const [run] = await tx`insert into radar.source_runs(source_id,started_at)
+      values(${feed.id},${feed.lastAttempt}) returning id`;
+    return { feed, runId: run.id as string };
+  });
+  if (!claimed) {
     await releaseExpired(db);
     return false;
   }
+  const { feed, runId } = claimed;
+  if(!feed.marketContext)onEvidenceRun?.();
   let requestId: number | undefined;
+  let savedPages = 0;
   const period = feed.trialEndsAt ? 6 : feed.intervalHours;
   const next = (retryAt?: string) => {
     if (!period) return null;
@@ -291,12 +325,14 @@ export async function runNext(db: Db, opts: Collectors = {}) {
             where o.source_id=${feed.id} and o.evidence_id=e.id and e.platform=${platform}
             and e.external_id=any(${result.unavailable!}::text[])`;
         }
-        const { added, changed, revised } = await savePage(tx, feed.id, platform, result.items, {
+        const { added, changed, revised } = feed.marketContext ? await saveMarketPage(tx,feed.id,result.items,!feed.lastSuccess) : await savePage(tx, feed.id, platform, result.items, {
           historical: !feed.lastSuccess,
           supplyOnly: feed.supplyOnly,
           since: ["github", "hn"].includes(feed.kind) ? null : feed.lastSuccess,
         });
         if (done) await tx`insert into radar.activity(event,source_id) values('complete',${feed.id})`;
+        if (end) await tx`update radar.source_runs set outcome=${done ? "complete" : "partial"},finished_at=greatest(now(),started_at)
+          where id=${runId} and outcome is null`;
         if (requestId) await tx`update radar.requests set outcome='ok' where id=${requestId}`;
         await tx`update radar.sources set cursor=${tx.json(result.cursor as postgres.JSONValue)},
           checkpoint=${!finished},last_new=last_new+${added},last_changed=last_changed+${changed},
@@ -307,8 +343,9 @@ export async function runNext(db: Db, opts: Collectors = {}) {
           where id=${feed.id}`;
         return revised;
       });
+      savedPages++;
       requestId = undefined;
-      if (changedIds.length) {
+      if (!feed.marketContext&&changedIds.length) {
         try {
           await startDemand(db, changedIds);
         } catch {
@@ -335,6 +372,9 @@ export async function runNext(db: Db, opts: Collectors = {}) {
           : "partial";
     await db.begin(async (tx) => {
       if (requestId) await tx`update radar.requests set outcome=${error.kind} where id=${requestId}`;
+      const outcome = denied ? "blocked" : error.kind === "rate" ? "limited" : opts.signal?.aborted ? "interrupted"
+        : savedPages > 0 ? "partial" : "error";
+      await tx`update radar.source_runs set outcome=${outcome},finished_at=greatest(now(),started_at) where id=${runId} and outcome is null`;
       await tx`update radar.sources set state=${state},message=${error.message},checkpoint=true,
         enabled=enabled and not ${denied || state === "error"},quarantined=quarantined or ${denied},
         blocked_until=${error.retryAt ?? null},next_at=${denied || state === "error" ? null : next(error.retryAt)} where id=${feed.id}`;
@@ -351,6 +391,7 @@ export async function recover(db: Db) {
   await db.begin(async (tx) => {
     await releaseExpired(tx);
     await tx`update radar.requests set outcome='interrupted' where outcome='reserved'`;
+    await tx`update radar.source_runs set outcome='interrupted',finished_at=greatest(now(),started_at) where outcome is null`;
     await tx`update radar.sources set state='partial',checkpoint=true,message='上次中断，可从已保存页继续',
       next_at=case when trial_ends_at > now() then now() when interval_hours>0 then now()+interval_hours*interval '1 hour' end where state='running'`;
   });
@@ -383,10 +424,7 @@ export async function work(db: Db, signal: AbortSignal, clients: Collectors, rea
         await expireYoutube(db);
         lastSweep = Date.now();
       }
-      if (await runNext(db, { ...clients, signal })) {
-        collected = true;
-        continue;
-      }
+      if (await runNext(db, { ...clients, signal },()=>{collected=true;}))continue;
       if (signal.aborted) break;
       // 每批最多六条；两批之间优先检查新采集，所有本机推理共用同一后台。
       try {

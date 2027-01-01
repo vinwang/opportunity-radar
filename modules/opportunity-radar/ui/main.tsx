@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { beijingDate, beijingTime, beijingWeekday } from "@aihot/contracts/time";
-import type { Dashboard } from "../types.ts";
+import type { Dashboard, Evidence, PriceChange } from "../types.ts";
 import {
   api,
   Icon,
+  Modal,
   pages,
   sessionKey,
   Submit,
@@ -17,9 +18,9 @@ import { CardEdit, CardList, CardView } from "./cards.tsx";
 import { Pool, Review, EvidenceInput, TaskReview } from "./evidence.tsx";
 import { Sources, SourceAdd, SourceDirectory } from "./sources.tsx";
 import { ProductDetail } from "./product-detail.tsx";
-import { investigating } from "./inquiry.tsx";
 import { saveProduct } from "./products.tsx";
 import { Today, Reports } from "./overview.tsx";
+import { DiscoveryHub } from "./discovery.tsx";
 import "./style.css";
 
 function Brand() {
@@ -80,6 +81,7 @@ function Login({ ready }: { ready: () => Promise<void> }) {
 }
 const descriptions: Record<Page, string> = {
   radar: "先挑一个值得验证的方向。点「加入机会库」确认保存，之后再跟进。",
+  discovery:"从陌生原文和市场背景发现方向，再明确选择需要验证的假设。",
   pool: "采集和导入的原文都在这里。反复出现的问题，雷达会帮你挑出来。",
   cards: "这里只放你保存的机会。到期复查或有重要新证据时，今日雷达会提醒你。",
   sources: "选择要跟踪的网站和内容。采集结果会出现在证据池。",
@@ -88,6 +90,8 @@ const descriptions: Record<Page, string> = {
 const catalogHash = "#sources/add";
 const boardViews = ["pending", "all", "excluded"];
 function selectedFilter() {
+  const found=/^#discovery\/(raw|shortlist|context(?::\d+)?)$/.exec(location.hash);
+  if(found)return found[1];
   const view = location.hash.slice("#radar/".length);
   if (location.hash.startsWith("#radar/") && boardViews.includes(view)) return view;
   const match = /^#radar\/([a-z][a-z0-9-]{1,62}(?:\/inquiry)?)$/.exec(location.hash);
@@ -95,6 +99,7 @@ function selectedFilter() {
   return location.hash === catalogHash ? "catalog" : "";
 }
 function currentPage() {
+  if(/^#discovery\/(?:raw|shortlist|context(?::\d+)?)$/.test(location.hash))return "discovery";
   if (location.hash === catalogHash) return "sources";
   const key = location.hash.slice(1);
   return Object.hasOwn(pages, key) ? (key as Page) : "radar";
@@ -111,10 +116,23 @@ function App() {
   const adding = page === "sources" && filter === "catalog";
   const seq = useRef(0),
     prev = useRef<Overlay | null>(null);
+  const latest=useRef<Dashboard|null>(null);
+  const inFlight=useRef<Promise<void>|null>(null);
+  const mode=useRef<"pool"|"full">(page==="pool"||page==="discovery"?"pool":"full");
+  const transition=useRef(0);
+  const polling=useRef(false);
+  const [working,setWorking]=useState(false);
+  const [pageRefresh,setPageRefresh]=useState(0);
+  const [reviewData,setReviewData]=useState<{item:Evidence;changes:PriceChange[]}|null>(null);
+  const [reviewError,setReviewError]=useState("");
+  const prepare=(to:Page,query="")=>{mode.current=to==="discovery"||to==="pool"&&!query.startsWith("topic:")&&query!=="topics"?"pool":"full";transition.current++;};
+
   function go(to: Page, query = "") {
     const hash =
       to === "sources" && query === "catalog"
         ? catalogHash
+        : to==="discovery"&&/^(?:raw|shortlist|context(?::\d+)?)$/.test(query)
+          ? "#discovery/"+query
         : to === "radar" && boardViews.includes(query)
           ? "#radar/" + query
           : to === "radar" && query.startsWith("product:")
@@ -122,6 +140,7 @@ function App() {
             : "#" + to;
     if (hash !== location.hash)
       history.pushState(to === "radar" && query.startsWith("product:") ? { fromWorkspace: true } : null, "", hash);
+    prepare(to,query);
     navigate(to);
     apply(query);
     reset((x) => x + 1);
@@ -129,24 +148,37 @@ function App() {
     prev.current = null;
     window.scrollTo({ top: 0 });
   }
-  const load = useCallback(async (quiet = false, strict = false) => {
-    const n = ++seq.current;
-    if (!quiet) busy(true);
-    try {
-      const snapshot = await api<Dashboard>("workspace");
-      if (n === seq.current) {
-        set(snapshot);
-        error("");
-      }
-    } catch (e) {
-      if (n === seq.current && sessionStorage.getItem(sessionKey)) error((e as Error).message);
-      if (strict) throw e;
-    } finally {
-      if (n === seq.current) busy(false);
+  const load = useCallback(async (quiet = false, strict = false, forceFull=false) => {
+    // An explicit post-mutation read waits for any earlier snapshot, then
+    // reads again. Concurrent explicit refreshes coalesce onto the newer one.
+    if(forceFull)mode.current="full";
+    const prior=inFlight.current;
+    if(prior) {
+      await prior.catch(()=>{});
+      if(inFlight.current&&inFlight.current!==prior) return inFlight.current;
     }
+    if(!sessionStorage.getItem(sessionKey))return;
+    const n = ++seq.current;
+    const target=mode.current;
+    if (!quiet) busy(true);
+    const task=(async()=>{
+      try {
+        const snapshot=await api<Dashboard>(target==="pool"?"pool/context":"workspace");
+        if(n===seq.current&&mode.current===target){
+          latest.current=snapshot;set(snapshot);error("");
+        }
+      } catch (e) {
+        if(n===seq.current&&sessionStorage.getItem(sessionKey))error((e as Error).message);
+        if(strict)throw e;
+      } finally {
+        if(n===seq.current)busy(false);
+      }
+    })();
+    inFlight.current=task;
+    try{await task;}finally{if(inFlight.current===task)inFlight.current=null;}
   }, []);
   const signOut = useCallback(() => {
-    seq.current++;
+    seq.current++;transition.current++;latest.current=null;
     sessionStorage.removeItem(sessionKey);
     open(null);
     prev.current = null;
@@ -158,6 +190,7 @@ function App() {
   useEffect(() => {
     if (sessionStorage.getItem(sessionKey)) void load();
     const pop = () => {
+      prepare(currentPage(),selectedFilter());
       navigate(currentPage());
       open(null);
       apply(selectedFilter());
@@ -200,28 +233,42 @@ function App() {
     window.addEventListener("keydown", navigateSearch);
     return () => window.removeEventListener("keydown", navigateSearch);
   }, [d, overlay, page, filter]);
-  const working =
-    d?.business?.demand?.state === "running" ||
-    d?.business?.demand?.state === "queued" ||
-    d?.sources.some((s) => s.state === "running" || s.state === "queued") ||
-    d?.business?.products.some((p) => investigating(p) || ["running", "queued"].includes(p.analysis.state));
-  useEffect(() => {
-    if (!d || overlay) return;
-    const timer = setTimeout(
-      () => {
-        if (document.visibilityState === "visible") void load(true);
-      },
-      working ? 2200 : 90000,
-    );
-    const visible = () => {
-      if (document.visibilityState === "visible") void load(true);
-    };
-    document.addEventListener("visibilitychange", visible);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", visible);
-    };
-  }, [working, d, load, overlay]);
+  useEffect(()=>{
+    if(d&&Boolean(d.poolOnly)!==(mode.current==="pool"))void load();
+  },[page,filter,d?.poolOnly,load]);
+  useEffect(()=>{
+    if(!d||overlay)return;
+    let cancelled=false,timer:ReturnType<typeof setTimeout>|undefined,active=false;
+    const schedule=()=>{if(!cancelled)timer=setTimeout(()=>void tick(),active?2200:10000);};
+    async function tick(){
+      if(cancelled)return;
+      if(polling.current){timer=setTimeout(()=>void tick(),500);return;}
+      if(document.visibilityState!=="visible"){schedule();return;}
+      polling.current=true;
+      try{
+        const status=await api<{version:string;poolVersion:string;working:boolean}>("workspace/status");
+        if(!cancelled){
+          active=status.working;setWorking(active);
+          if(!inFlight.current&&latest.current?.workspaceVersion!==(latest.current?.poolOnly?status.poolVersion:status.version))await load(true);
+          else if(!inFlight.current)error("");
+        }
+      }catch(e){if(!cancelled&&sessionStorage.getItem(sessionKey))error((e as Error).message);}
+      finally {polling.current=false;schedule();}
+    }
+    function visible(){if(document.visibilityState==="visible"){clearTimeout(timer);if(!polling.current)void tick();else timer=setTimeout(()=>void tick(),500);}}
+    void tick();
+    document.addEventListener("visibilitychange",visible);
+    return()=>{cancelled=true;clearTimeout(timer);document.removeEventListener("visibilitychange",visible);};
+  },[!!d,overlay,load]);
+  useEffect(()=>{
+    setReviewData(null);setReviewError("");
+    if(overlay?.type!=="review")return;
+    const controller=new AbortController();
+    void api<{item:Evidence;changes:PriceChange[]}>("evidence/"+overlay.id,undefined,controller.signal)
+      .then(value=>{if(!controller.signal.aborted)setReviewData(value);})
+      .catch(e=>{if(!controller.signal.aborted)setReviewError((e as Error).message);});
+    return()=>controller.abort();
+  },[overlay]);
   if (!d && loading)
     return (
       <div className="center">
@@ -239,11 +286,18 @@ function App() {
       </div>
     );
   if (!d) return <Login ready={load} />;
+  if (d.poolOnly && page!=="pool"&&page!=="discovery")return <div className="center"><Brand/><p>{err||"正在按需读取工作区…"}</p><button className="btn" onClick={()=>load(false,true,true)}>重新读取</button></div>;
   const show = (o: Overlay | null) => {
+    if(d.poolOnly&&(o?.type==="edit"||o?.type==="card")){
+      const n=++transition.current;
+      void load(false,true,true).then(()=>{if(n===transition.current){prev.current=null;open(o);}}).catch(()=>{});
+      return;
+    }
     if (o?.type === "source" && !o.platform && !o.template) {
       go("sources", "catalog");
       return;
     }
+    transition.current++;
     if (o) {
       // A returned background read must not change the record being reviewed mid-edit.
       seq.current++;
@@ -256,16 +310,18 @@ function App() {
     d,
     go,
     show,
-    refresh: () => load(true, true),
+    pageRefresh,
+    refresh: async()=>{await load(true,true);setPageRefresh(n=>n+1);},
+    refreshFull: ()=>load(true,true,true),
     done: async (msg) => {
       open(null);
       toast(msg);
-      await load(true);
+      await load(true);setPageRefresh(n=>n+1);
     },
     toast,
   };
   const card = overlay && "id" in overlay ? d.cards.find((a) => a.id === overlay.id) : undefined;
-  const item = overlay?.type === "review" ? d.evidence.find((a) => a.id === overlay.id) : null;
+  const item = overlay?.type === "review" && reviewData?.item.id===overlay.id ? reviewData.item : null;
   const focus =
     page === "pool" && filter.startsWith("topic:") ? d.topics?.find((t) => t.title === filter.slice(6)) : null;
   const productKey = page === "radar" && filter.startsWith("product:") ? filter.slice(8).split("/")[0] : "";
@@ -273,8 +329,9 @@ function App() {
   const stamp = beijingDate(d.generatedAt);
   const summary = {
     radar: [Number(stamp.slice(5, 7)) + " 月 " + Number(stamp.slice(8)) + " 日", beijingWeekday(stamp)].join("，"),
+    discovery:"私有 · 今日发现与验证",
     cards: d.cards.length + " 个机会",
-    pool: d.evidence.length + " 条反馈",
+    pool: (d.poolCount??d.evidence.length) + " 条可见反馈",
     sources: d.sources.filter((s) => s.kind !== "manual" && !s.archived).length + " 个信源",
     notes: "北京时间",
   }[page];
@@ -317,7 +374,7 @@ function App() {
             </button>
             <button
               className={"icon refresh" + (loading || working ? " busy" : "")}
-              onClick={() => load()}
+              onClick={async()=>{await load();setPageRefresh(n=>n+1);}}
               aria-label="刷新本地记录"
               title={"刷新本机数据 · " + beijingTime(d.generatedAt) + " 更新，不会采集"}
             >
@@ -391,7 +448,8 @@ function App() {
                   导入
                 </button>
               )}
-              {!adding && !focus && page !== "notes" && page !== "radar" && (
+              {page==="discovery"&&<button className="btn" onClick={()=>go("sources","catalog")}>配置背景与广域来源</button>}
+              {!adding && !focus && page !== "notes" && page !== "radar" && page!=="discovery" && (
                 <button
                   className="btn primary"
                   onClick={() => show({ type: page === "sources" ? "source" : page === "pool" ? "add" : "edit" })}
@@ -409,6 +467,7 @@ function App() {
             <button onClick={() => load()}>重试</button>
           </div>
         )}
+        {d.isolatedOffline&&<div className="notice" role="status">云端隔离验收工作台 · 不执行真实采集、模型或外部调查。可本机导入、浏览和核对；与原用户电脑的数据独立。</div>}
         {d.workerOk === false && (
           <div className="notice error" role="alert">
             采集进程已离线，请先重启本机服务。现有记录仍可查看。
@@ -437,6 +496,8 @@ function App() {
             )
           ) : page === "radar" ? (
             <Today w={w} view={filter} />
+          ) : page === "discovery" ? (
+            <DiscoveryHub w={w} initial={filter}/>
           ) : page === "cards" ? (
             <CardList w={w} initial={filter} />
           ) : page === "pool" ? (
@@ -473,9 +534,11 @@ function App() {
           w={w}
         />
       )}
-      {overlay?.type === "review" && item && <Review x={item} w={w} back={() => open(prev.current)} />}
+      {overlay?.type === "review" && (item
+        ? <Review key={item.id} x={item} w={{...w,d:{...w.d,changes:reviewData!.changes}}} back={()=>open(prev.current)}/>
+        : <Modal title="核对证据" close={()=>open(prev.current)}><p role={reviewError?"alert":"status"}>{reviewError||"正在读取当前可见的原文…"}</p></Modal>)}
       {overlay?.type === "source" && (
-        <SourceAdd initial={overlay.platform} template={overlay.template} targetHint={overlay.target} w={w} />
+        <SourceAdd initial={overlay.platform} template={overlay.template} targetHint={overlay.target} broadHint={overlay.broadIntake} marketHint={overlay.marketContext} directionGuard={overlay.directionGuard} w={w} />
       )}
       {(overlay?.type === "import" || overlay?.type === "add") && (
         <EvidenceInput bulk={overlay.type === "import"} platform={overlay.platform} w={w} />

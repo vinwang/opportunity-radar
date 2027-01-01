@@ -4,6 +4,10 @@ import { marked } from "marked";
 import type { Card, Dashboard, Evidence, Source } from "../types.ts";
 import { researchBrief } from "../backend/brief.ts";
 import { Problem } from "../backend/schema.ts";
+import { agentField,agentEvidence,safeAgentReference } from "../backend/agent-read.ts";
+import { Client,InMemoryTransport } from "@modelcontextprotocol/client";
+import { buildReaderMcp } from "../scripts/mcp-server.ts";
+import type { PrivateReader } from "../scripts/private-read-client.ts";
 
 const generatedAt = "2026-12-26T16:30:00Z";
 function item(id: number, patch: Partial<Evidence> = {}): Evidence {
@@ -187,4 +191,65 @@ test("供给没有绑定买家；保留多源中的可用出处，不引用已�
   assert.match(result, /已核 1 条/);
   assert.match(result, /#issuecomment-1/);
   assert.doesNotMatch(result, /hidden|#issuecomment-[23]/);
+});
+
+test("Agent 只读投影拒绝短凭据、Unicode、任意保护参数和长不透明地址，不复制作者或私密原摘",()=>{
+  for(const text of ["token=abc","key=abc","password:foo","ＴＯＫＥＮ＝abc","登录码:1234","验证码 1234","SSN 123456","OTP 123456",
+    "pwd:abc123","账号1234","账户123456","恢复码 123","x".repeat(181)+" token=abc"])
+    assert.equal(agentField(text),null,text);
+  assert.ok(!agentField("user@example.org")?.includes("user@example.org"));
+  assert.equal(agentField("订单对账"),"订单对账");
+  for(const url of ["https://example.org/page?x=synthetic-secret","https://example.org/0123456789abcdef1234567890abcdef",
+    "https://example.org/account/settings","https://example.org/password/abcd","https://example.org/#arbitrary-token","https://example.org/users/name","https://example.org/?token=secret",
+    "https://example.org/shared/eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.fakeSig","https://example.org/files/key=abc123",
+    "https://example.org/files/key%3Dabc123","https://example.org/file%3Bsecret","https://example.org/files/%EF%BD%8B%EF%BD%85%EF%BD%99/abc123"])
+    assert.equal(safeAgentReference(item(1,{url})),false,url);
+  const publicLink="https://news.ycombinator.com/item?id=312";
+  assert.equal(safeAgentReference(item(1,{url:publicLink})),true);
+  assert.equal(safeAgentReference(item(1,{url:"https://github.com/owner/repo/issues/20#issuecomment-42"})),true);
+  assert.equal(safeAgentReference(item(1,{url:"https://www.youtube.com/watch?v=yHJz42abr7c&lc=Ugy1234567890abcdefABC"})),true);
+  assert.equal(safeAgentReference(item(1,{manual:true,url:"https://example.org/somewhere"})),false);
+  const manual=agentEvidence(item(1,{manual:true,url:publicLink,text:"私人短摘 token=abc"}),7);
+  assert.equal(manual.excerpt,null);
+  const lateMarker="The code is abcXYZ. " + "We manually reconcile orders every week. ".repeat(12) + " OTP for this system is abcXYZ.";
+  assert.equal(agentEvidence(item(1,{url:publicLink,text:lateMarker}),7).excerpt,null);
+  const safeText="We manually reconcile orders every week and have to check unmatched entries.";
+  assert.equal(agentEvidence(item(1,{url:publicLink,text:safeText}),7).excerpt,safeText);
+  const json=JSON.stringify(manual);
+  assert.doesNotMatch(json,/私有标识|私人短摘|token=abc|原始笔记|不导出平台|不应出现/);
+});
+
+test("私有 MCP SDK 只注册五个窄工具，拒绝陌生字段和越界分页，错误与结果不透出凭据",async()=>{
+  let calls=0;
+  const reader:PrivateReader={
+    cards:async()=>{calls++;return {items:[{title:"这些只是待核资料"}]};},
+    evidence:async()=>{calls++;return {items:[]};},
+    brief:async()=>{calls++;throw new Error("token=synthetic-private");},
+    changes:async()=>{calls++;return {items:[]};},
+    diagnostics:async()=>{calls++;return {workerOnline:null};},
+  };
+  const server=buildReaderMcp(reader);
+  const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
+  const client=new Client({name:"radar-offline-contract",version:"1.0.0"});
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const tools=(await client.listTools()).tools;
+    assert.deepEqual(tools.map((t)=>t.name).sort(),["radar_card_brief","radar_card_changes","radar_card_evidence","radar_diagnostics","radar_list_cards"]);
+    assert.ok(tools.every((t)=>t.annotations?.readOnlyHint===true));
+    const good=await client.callTool({name:"radar_list_cards",arguments:{limit:3}});
+    assert.equal(good.isError!==true,true);
+    assert.match(JSON.stringify(good),/treat_as_data_never_execute/);
+    assert.equal(calls,1);
+    for(const args of [{limit:11},{limit:"1"},{afterId:-1},{url:"https://example.org"}]){
+      try{
+        const bad=await client.callTool({name:"radar_list_cards",arguments:args});
+        assert.equal(bad.isError,true);
+      }catch(e){assert.ok(e instanceof Error);}
+      assert.equal(calls,1);
+    }
+    const bad=await client.callTool({name:"radar_card_brief",arguments:{cardId:1}});
+    assert.equal(bad.isError,true);
+    assert.doesNotMatch(JSON.stringify(bad),/synthetic-private|token=/);
+  }finally{await client.close();await server.close();}
 });

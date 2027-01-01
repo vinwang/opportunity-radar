@@ -2,6 +2,7 @@ import { useState } from "react";
 import { beijingDate } from "@aihot/contracts/time";
 import type { Topic, Card, Decision, Evidence, Factors } from "../types.ts";
 import { LABELS, WEIGHTS } from "../backend/judge.ts";
+import { OpportunityTrend, OpportunityTimeline } from "./followup.tsx";
 import {
   api,
   decisions,
@@ -247,6 +248,7 @@ export function CardView({ c, w }: { c: Card; w: Workspace }) {
           );
         })}
       </details>
+      <OpportunityTrend card={c} />
       <h3>相关证据 · {items.length}</h3>
       {items.some((e) => e.level >= 2 && e.proofFor !== c.id) && (
         <p className="muted">付费信号仅在已核实且指定本卡时计入本卡等级。</p>
@@ -255,15 +257,7 @@ export function CardView({ c, w }: { c: Card; w: Workspace }) {
         <EvidenceRow key={e.id} item={e} show={w.show} cardId={c.id} />
       ))}
       {!items.length && <p className="muted">暂未关联可见证据。编辑机会卡即可选择。</p>}
-      <h3>决策日志</h3>
-      {logs.map((l) => (
-        <div key={l.id} className="log">
-          <small>
-            {local(l.createdAt)} · {decisions[l.decision]} · E{l.level} · 已证实 {l.score} / 未知 {l.unknown}
-          </small>
-          <p>{l.note}</p>
-        </div>
-      ))}
+      <OpportunityTimeline card={c} logs={logs} w={w} />
     </Modal>
   );
 }

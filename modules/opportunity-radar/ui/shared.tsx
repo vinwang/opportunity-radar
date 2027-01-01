@@ -5,6 +5,7 @@ import { topicCard } from "../topic-routing.ts";
 import type { Dashboard, Evidence, Source, Topic } from "../types.ts";
 
 const paths = {
+  discovery: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM15 9l-2 4-4 2 2-4 4-2Z",
   radar: "M21 12a9 9 0 1 1-9-9 M17 12a5 5 0 1 1-5-5 M12 12l8-8 M18 4a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
   cards: "M4 5h16v15H4z M8 5V3h8v2M8 10h8M8 14h5",
   pool: "M3 6l9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 16l9 4 9-4",
@@ -52,7 +53,7 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
     </svg>
   );
 }
-export const pages = { radar: "今日雷达", cards: "机会库", pool: "证据池", sources: "信源管理", notes: "复盘报告" };
+export const pages = { radar: "今日雷达", discovery:"发现中心", cards: "机会库", pool: "证据池", sources: "信源管理", notes: "复盘报告" };
 export type Page = keyof typeof pages;
 export const kinds = { pain: "需求", counter: "反证", supply: "供给", related: "相邻", noise: "噪声" };
 export const decisions = { watch: "观察中", ready: "准备验证", testing: "验证中", paused: "已暂停", dropped: "已放弃" };
@@ -140,13 +141,14 @@ export function DemandHint({ item }: { item: Evidence }) {
 }
 
 export const sessionKey = "opportunity.session";
-export async function api<T>(path: string, body?: unknown): Promise<T> {
+export async function api<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const token = sessionStorage.getItem(sessionKey);
   const headers: Record<string, string> = { "x-radar": "1" };
   if (token) headers.authorization = "Bearer " + token;
   if (body !== undefined) headers["content-type"] = "application/json";
   const r = await fetch("/api/" + path, {
     method: body !== undefined ? "POST" : "GET",
+    signal,
     credentials: "omit",
     headers,
     redirect: "error",
@@ -173,13 +175,15 @@ export type Overlay =
       product?: { key: string; fingerprint: string; single: boolean };
     }
   | { type: "review"; id: number }
-  | { type: "add" | "import" | "source"; platform?: string; template?: number; target?: string };
+  | { type: "add" | "import" | "source"; platform?: string; template?: number; target?: string; broadIntake?: boolean; marketContext?:boolean; directionGuard?:{id:number;version:number} };
 export type Workspace = {
   d: Dashboard;
   go: (p: Page, filter?: string) => void;
   show: (o: Overlay | null) => void;
   done: (msg: string) => Promise<void>;
   refresh: () => Promise<void>;
+  refreshFull?: () => Promise<void>;
+  pageRefresh?: number;
   toast: (msg: string) => void;
 };
 export function TopicAction({ w, task, compact = false }: { w: Workspace; task: Topic; compact?: boolean }) {

@@ -96,12 +96,16 @@ export const cardSchema = cardFields.extend({
   version: instant.optional(),
 });
 export type CardInput = z.output<typeof cardSchema>;
+export const directionGuardSchema=z.strictObject({id,version:z.int().positive()});
 export const sourceSchema = z.strictObject({
   name: required(80),
   kind: z.enum(connectorKinds),
   allowPublicDns: z.boolean().default(false),
   authorized: z.boolean().optional(),
   supplyOnly: z.boolean().default(false),
+  broadIntake: z.boolean().default(false),
+  marketContext: z.boolean().default(false),
+  directionGuard: directionGuardSchema.optional(),
   target: required(2048),
   query: str(1500).default(""),
   intervalHours: z

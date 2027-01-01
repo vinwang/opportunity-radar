@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename,dirname,isAbsolute,join } from "node:path";
 import postgres from "postgres";
 import { dbOptions } from "../scripts/db.ts";
 import { Problem } from "./schema.ts";
@@ -68,13 +68,22 @@ function keyAt(dir: string, base: string) {
   return bound?.base === base ? bound.apiKey : undefined;
 }
 
+// Only the original absolute private Unix socket path can bind model
+// credentials. In particular a TCP deployment must never resolve a folder
+// relative to cwd (dirname("127.0.0.1") is ".").
+function socketRuntime(db:Db) {
+  const host=db.options.host[0];
+  return typeof host==="string"&&isAbsolute(host)&&basename(host)==="pg_socket"?dirname(host):null;
+}
 export function keyBaseUrl(db: Db) {
-  return compatibleKey(dirname(db.options.host[0]))?.base ?? null;
+  const dir=socketRuntime(db);
+  return dir?compatibleKey(dir)?.base??null:null;
 }
 
 export function gptKeyReady(db: Db, base = DEFAULT_BASE_URL, model = "") {
-  const key = keyAt(dirname(db.options.host[0]), base);
-  return !!key && !model.includes(key);
+  const dir=socketRuntime(db);
+  const key=dir?keyAt(dir,base):undefined;
+  return !!key&&!model.includes(key);
 }
 
 export async function gptBlocks(db: Query): Promise<number> {
@@ -149,7 +158,8 @@ export async function gptJson<T>(
       : { max_tokens: 1600 }),
   });
   if (Buffer.byteLength(body) > 24576) throw new Problem("兼容接口输入超长，未发送");
-  const dir = dirname(db.options.host[0]);
+  const dir=socketRuntime(db);
+  if(!dir)throw new Problem("仅原私有 Unix 套接字可使用模型凭据；隔离部署不发送模型请求",503);
   const options = dbOptions(dir);
   const key = keyAt(dir, baseUrl);
   if (!key || model.includes(key)) throw new Problem("请核对接口地址、模型和专用密钥", 503);

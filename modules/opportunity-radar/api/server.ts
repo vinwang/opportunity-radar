@@ -9,6 +9,7 @@ import {
   checkedSource,
   readSource,
   setSource,
+  setSourcePurpose,
   scheduleGroup,
   reserveCredential,
   pauseCredential,
@@ -17,7 +18,7 @@ import {
   rememberLimit,
   type Collectors,
 } from "../backend/worker.ts";
-import { cardSchema, inbound, importSchema, Problem, reviewSchema, sourceSchema } from "../backend/schema.ts";
+import { cardSchema, inbound, importSchema, Problem, reviewSchema, sourceSchema,directionGuardSchema } from "../backend/schema.ts";
 import { day, dashboard, importItems, review, saveCard, withdraw, type Db } from "../backend/store.ts";
 import { isTopicNotice } from "../backend/web-sources.ts";
 import { researchBrief } from "../backend/brief.ts";
@@ -33,7 +34,12 @@ import { researchInput } from "../backend/research-worker.ts";
 import { configureAI } from "../backend/ai.ts";
 import { startDemand } from "../backend/demand-worker.ts";
 import { submitInquiries } from "../backend/inquiry-worker.ts";
-import { renderReport } from "../backend/report.ts";
+import { renderReport,renderDiscoveryBrief } from "../backend/report.ts";
+import { acknowledgeOpportunity, lockOpportunityMutations } from "../backend/card-followup.ts";
+import { listAgentCards,readAgentEvidence,readAgentBrief,readAgentChanges,readDiagnostics } from "../backend/agent-read.ts";
+import { contextQuery,directionsQuery,readMarketContext,readDiscoveryOverview,readDirections,createDirection,editDirection,currentDirectionDraft } from "../backend/discovery-center.ts";
+import { evidencePageQuery, poolContext, readEvidencePage, readPoolEvidence } from "../backend/evidence-page.ts";
+import { agentPaths,diagnosticsPath,agentCardQuery,agentEvidenceQuery,agentChangesQuery,agentTrust } from "../agent-protocol.ts";
 
 const itemId = (params: unknown) =>
   z.object({ id: z.coerce.number().int().positive().max(2147483647) }).parse(params).id;
@@ -51,6 +57,9 @@ export function privateApi(
     redditIssue?: boolean;
     webParser?: boolean;
     workerOk: () => boolean;
+    agentReadGeneration?: () => string | null;
+    isolatedOffline?:boolean;
+    instance?:string;
   },
 ) {
   if (config.access.length < 20) throw new Error("本机访问口令未配置");
@@ -59,9 +68,22 @@ export function privateApi(
   const app = Fastify({ logger: false, bodyLimit: 1_048_576, requestTimeout: 12000, trustProxy: false });
   const hosts = new Set([`127.0.0.1:${config.port}`, `localhost:${config.port}`]);
   const sessions = new Map<string, number>();
+  // Opt-in readers have no workspace or mutation capability and cannot evict
+  // normal interactive sessions. Revocation is checked on every reader GET.
+  const readers = new Map<string, number>();
+  const agentRoutes = new Set<string>(agentPaths);
+  const readRoutes = new Set<string>([...agentPaths, diagnosticsPath]);
+  let readerGeneration:string|null=null;
+  const readerRequests=new WeakMap<object,string>();
+  const agentEnabled = () => {
+    const generation=config.agentReadGeneration?.()??null;
+    if(generation!==readerGeneration) readers.clear();
+    readerGeneration=generation;
+    return generation!==null;
+  };
   // Host cookies also go to other ports on localhost. Keep a per-tab, origin-scoped bearer instead.
   const session = (header = "") => header.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? "";
-  let attempts: number[] = [];
+  let attempts: number[] = [], readerAttempts:number[]=[];
   const restricted = new Set(["/api/login", "/api/health"]);
   app.addHook("onRequest", async (req, reply) => {
     const host = req.headers.host ?? "";
@@ -88,8 +110,38 @@ export function privateApi(
     // Only public routes explicitly declared below skip authentication. Never use the raw URL as the boundary.
     const route = req.routeOptions.url ?? "";
     if (["/", "/assets/:file", "/mark.svg"].includes(route) || restricted.has(route)) return;
-    if ((sessions.get(session(req.headers.authorization)) ?? 0) <= Date.now())
+    const supplied = session(req.headers.authorization);
+    if (readers.has(supplied)) {
+      if (!agentEnabled() || req.method !== "GET" || !readRoutes.has(route))
+        throw new Problem("此只读会话无权访问该入口",403);
+      if ((readers.get(supplied)??0) <= Date.now()) throw new Problem("只读会话已失效",401);
+      readerRequests.set(req,readerGeneration!);
+      return;
+    }
+    if ((sessions.get(supplied) ?? 0) <= Date.now())
       throw new Problem("请先登录本机雷达", 401);
+    if (agentRoutes.has(route)) {
+      if (!agentEnabled()) throw new Problem("未启用本机 Agent 只读入口",403);
+      readerRequests.set(req,readerGeneration!);
+    }
+  });
+  app.addHook("onSend",async(req,reply,payload)=>{
+    const generation=readerRequests.get(req);
+    if(generation!==undefined&&(!agentEnabled()||readerGeneration!==generation)){
+      reply.code(403).type("application/json");
+      return JSON.stringify({error:"本机 Agent 只读授权已变化"});
+    }
+    return payload;
+  });
+  // Explicit isolated deployment is a staging workspace, not a live source
+  // runner. Keep local imports/review and no-network source saving available.
+  if(config.isolatedOffline)app.addHook("preHandler",async req=>{
+    const route=req.routeOptions.url??"";
+    if(req.method!=="POST")return;
+    const body=req.body as {action?:string}|undefined;
+    if(["/api/sources/preview","/api/sources/trial","/api/ai","/api/demand","/api/inquiries","/api/products/:key/research"].includes(route)||
+      route==="/api/schedule"&&body?.action==="start"||route==="/api/sources/:id"&&body?.action==="sync")
+      throw new Problem("云端隔离验收：不执行真实采集、模型或外部调查；本机导入与核对仍可用",403);
   });
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, _req, reply) => {
     if (err instanceof Problem) return reply.code(err.status).send({ error: err.message });
@@ -108,36 +160,93 @@ export function privateApi(
   });
   app.get("/api/health", async () => {
     await db`select 1`;
-    return { ok: config.workerOk(), service: "opportunity-radar" };
+    return { ok: config.workerOk(), service: "opportunity-radar", ...(config.instance?{instance:config.instance}:{}) };
   });
   app.post("/api/login", async (req) => {
+    const { access, scope } = z.strictObject({ access: z.string().max(256), scope:z.literal("reader").optional() }).parse(req.body);
+    if (scope==="reader" && !agentEnabled()) throw new Problem("未启用本机 Agent 只读入口",403);
     attempts = attempts.filter((t) => t > Date.now() - 60000);
-    if (attempts.length >= 8) throw new Problem("尝试次数过多，请一分钟后再试", 429);
-    const { access } = z.strictObject({ access: z.string().max(256) }).parse(req.body);
+    readerAttempts = readerAttempts.filter((t)=>t>Date.now()-60000);
+    const failures=scope==="reader"?readerAttempts:attempts;
+    if (failures.length >= (scope==="reader"?4:8)) throw new Problem("尝试次数过多，请一分钟后再试", 429);
     const submitted = Buffer.from(access.trim()),
       expected = Buffer.from(config.access);
     if (expected.length !== submitted.length || !timingSafeEqual(submitted, expected)) {
-      attempts.push(Date.now());
+      failures.push(Date.now());
       throw new Problem("登录码不正确，请使用本机登录码文件", 401);
     }
-    attempts = [];
-    for (const [id, end] of sessions) if (end <= Date.now()) sessions.delete(id);
-    if (sessions.size >= 24) sessions.delete(sessions.keys().next().value!);
+    if(scope==="reader")readerAttempts=[];else attempts=[];
+    const pool = scope==="reader" ? readers : sessions;
+    const capacity = scope==="reader" ? 8 : 24;
+    const seconds = scope==="reader" ? 3600 : lifetime;
+    for (const [id,end] of pool) if (end <= Date.now()) pool.delete(id);
+    if (pool.size >= capacity) pool.delete(pool.keys().next().value!);
     const id = randomBytes(32).toString("hex");
-    sessions.set(id, Date.now() + lifetime * 1000);
+    pool.set(id, Date.now() + seconds * 1000);
+    if(scope==="reader")readerRequests.set(req,readerGeneration!);
     return { ok: true, session: id };
   });
   app.post("/api/logout", async (req) => {
     sessions.delete(session(req.headers.authorization));
     return { ok: true };
   });
-  app.get("/api/workspace", async () => ({
-    ...(await dashboard(db, config.youtube)),
-    webParser: config.webParser ?? false,
-    redditConfigured,
-    redditIssue: config.redditIssue ?? false,
-    workerOk: config.workerOk(),
-  }));
+  app.get("/api/agent/cards", async (req) => ({...await listAgentCards(db,agentCardQuery.parse(req.query)),trust:agentTrust}));
+  app.get("/api/agent/cards/:id/evidence",async(req)=>({...await readAgentEvidence(db,itemId(req.params),agentEvidenceQuery.parse(req.query)),trust:agentTrust}));
+  app.get("/api/agent/cards/:id/brief",async(req)=>{
+    z.strictObject({}).parse(req.query);
+    return {...await readAgentBrief(db,itemId(req.params)),trust:agentTrust};
+  });
+  app.get("/api/agent/cards/:id/changes",async(req)=>({...await readAgentChanges(db,itemId(req.params),agentChangesQuery.parse(req.query)),trust:agentTrust}));
+  app.get(diagnosticsPath,async(req)=>{
+    z.strictObject({}).parse(req.query);
+    return readDiagnostics(db,config.workerOk());
+  });
+  // A token changes only after a committed Radar mutation, listener recovery,
+  // Beijing date boundary or worker state change. Capture before reading the
+  // snapshot so a later commit cannot be swallowed by a slow dashboard read.
+  let epoch=randomBytes(12).toString("hex"), revision=0,poolRevision=0,evidenceRevision=0;
+  let stopNotice:(()=>Promise<unknown>)|undefined;
+  app.addHook("onReady",async()=>{
+    const listener=await db.listen("radar_workspace_change",lane=>{revision++;if(lane==="pool"||lane==="evidence")poolRevision++;if(lane==="evidence")evidenceRevision++;},()=>{
+      epoch=randomBytes(12).toString("hex"); revision=poolRevision=evidenceRevision=0;
+    });
+    stopNotice=listener.unlisten;
+  });
+  app.addHook("onClose",async()=>{if(stopNotice)await stopNotice();});
+  const version=(lane:"full"|"pool"|"evidence"="full")=>[epoch,lane==="full"?revision:lane==="pool"?poolRevision:evidenceRevision,day(new Date()),lane==="evidence"?0:Number(config.workerOk())].join(":");
+  const flags=()=>({webParser:config.webParser??false,redditConfigured,redditIssue:config.redditIssue??false,
+    workerOk:config.workerOk(),youtubeConfigured:config.youtube,...(config.isolatedOffline?{isolatedOffline:true}:{})});
+  app.get("/api/workspace/status",async()=>{
+    const [row]=await db`select exists(select 1 from radar.sources where state in ('queued','running'))
+       or exists(select 1 from radar.demand_reviews where state in ('queued','running'))
+       or exists(select 1 from radar.product_research where state in ('queued','running'))
+       or exists(select 1 from radar.inquiries where state in ('queued','running')) as working`;
+    return {version:version(),poolVersion:version("pool"),evidenceVersion:version("evidence"),workerOk:config.workerOk(),working:row.working};
+  });
+  app.get("/api/workspace",async()=>{
+    const workspaceVersion=version(),evidenceVersion=version("evidence");
+    return {...await dashboard(db,config.youtube),...flags(),workspaceVersion,evidenceVersion};
+  });
+  app.get("/api/pool/context",async()=>{
+    const workspaceVersion=version("pool"),evidenceVersion=version("evidence");
+    return {...await poolContext(db),...flags(),workspaceVersion,evidenceVersion};
+  });
+  app.get("/api/evidence/page",async req=>readEvidencePage(db,evidencePageQuery.parse(req.query),new Date(),version("evidence")));
+  app.get("/api/evidence/:id",async req=>readPoolEvidence(db,itemId(req.params)));
+  app.get("/api/discovery/overview",async(req)=>{z.strictObject({}).parse(req.query);return readDiscoveryOverview(db,config.workerOk());});
+  app.get("/api/discovery/brief",async(req,reply)=>{
+    z.strictObject({}).parse(req.query);
+    return reply.type("text/markdown; charset=utf-8").send(renderDiscoveryBrief(await readDiscoveryOverview(db,config.workerOk())));
+  });
+  app.get("/api/discovery/context",async req=>readMarketContext(db,contextQuery.parse(req.query)));
+  app.get("/api/discovery/directions",async req=>readDirections(db,directionsQuery.parse(req.query)));
+  app.post("/api/discovery/directions",async req=>createDirection(db,req.body));
+  app.post("/api/discovery/directions/:id",async req=>editDirection(db,itemId(req.params),req.body));
+  app.get("/api/discovery/directions/:id/prefill",async req=>{
+    const {version}=z.strictObject({version:z.coerce.number().int().positive()}).parse(req.query);
+    return db.begin("isolation level repeatable read read only",tx=>currentDirectionDraft(tx,{id:itemId(req.params),version}));
+  });
+
   app.post("/api/day", async (req) => {
     const input = z
       .strictObject({
@@ -166,7 +275,12 @@ export function privateApi(
   app.get("/api/report", async (req, reply) => {
     const { days } = z.object({ days: z.enum(["1", "7"]).default("1") }).parse(req.query);
     const data = await dashboard(db, config.youtube);
-    return reply.type("text/markdown; charset=utf-8").send(days === "1" ? data.report : renderReport(data, 7));
+    let report=days==="1"?data.report:renderReport(data,7);
+    if(days==="1"){
+      try{report+=renderDiscoveryBrief(await readDiscoveryOverview(db,config.workerOk()));}
+      catch{report+="\n## 发现中心今日简报\n暂未读取成功，不代表没有待核方向。\n";}
+    }
+    return reply.type("text/markdown; charset=utf-8").send(report);
   });
   app.get("/api/cards/:id/brief", async (req, reply) => {
     const id = itemId(req.params);
@@ -194,7 +308,10 @@ export function privateApi(
   app.post("/api/evidence/:id/withdraw", async (req) => {
     const id = itemId(req.params),
       { revision } = z.strictObject({ revision: z.int().positive() }).parse(req.body);
-    await db.begin((tx) => withdraw(tx, id, revision));
+    await db.begin(async (tx) => {
+      await lockOpportunityMutations(tx);
+      await withdraw(tx, id, revision);
+    });
     return { id };
   });
   const lookup = async (params: unknown, stamp?: string) => {
@@ -229,6 +346,7 @@ export function privateApi(
     if (p.assessment.blocked || p.feedback === "dismiss") throw new Problem("此方向已排除，请先恢复再保存", 409);
     if (!card.evidenceIds.some((id) => p.ids.includes(id))) throw new Problem("请保留至少一条本产品的原始需求反馈");
     const id = await db.begin(async (tx) => {
+      await lockOpportunityMutations(tx);
       await checkReferences(tx, p, d);
       return saveCard(tx, card, undefined, p.key);
     });
@@ -237,6 +355,12 @@ export function privateApi(
   app.post("/api/cards", async (req) => {
     const data = cardSchema.parse(req.body);
     return { id: await db.begin((tx) => saveCard(tx, data)) };
+  });
+  app.post("/api/cards/:id/acknowledge", async (req) => {
+    const id = itemId(req.params);
+    const { key } = z.strictObject({ key: z.string().regex(/^[a-f0-9]{64}$/) }).parse(req.body);
+    await db.begin((tx) => acknowledgeOpportunity(tx, id, key));
+    return { ok: true };
   });
   app.post("/api/cards/:id", async (req) => {
     const id = itemId(req.params),
@@ -249,6 +373,7 @@ export function privateApi(
 
   app.post("/api/sources/preview", async (req) => {
     const s = checkedSource(req.body, config.youtube, redditConfigured);
+    if(s.directionGuard)await currentDirectionDraft(db,s.directionGuard);
     if (s.kind === "html" && !config.webParser) throw new Problem("本项目的 Scrapling 解析组件未就绪");
     const now = Date.now();
     while (previewTimes.length && previewTimes[0] < now - 60000) previewTimes.shift();
@@ -258,7 +383,14 @@ export function privateApi(
     if (blocked.length || (await limitUntil(db, s))) throw new Problem("该站正在限流，请稍后再试", 429);
     previewTimes.push(now);
     try {
-      const p = await readSource({ ...s, cursor: {} }, clients, () => reserveCredential(db, s.kind));
+      const p = await readSource({ ...s, cursor: {} }, clients, async()=>{
+        if(s.directionGuard)await currentDirectionDraft(db,s.directionGuard);
+        await reserveCredential(db,s.kind);
+      });
+      // A previously authorized request may already have left the machine.
+      // Do not return its preview if the underlying direction has since lost
+      // permission or changed; never retry or refund that actual request.
+      if(s.directionGuard)await currentDirectionDraft(db,s.directionGuard);
       const items = p.items.filter((e) => !e.withdrawn && !isTopicNotice(e));
       return {
         total: items.length,
@@ -301,15 +433,21 @@ export function privateApi(
       .parse(req.body);
     return startTrial(db, ids);
   });
+  app.post("/api/sources/:id/purpose",async req=>{
+    const {broadIntake,expected}=z.strictObject({broadIntake:z.boolean(),expected:z.boolean()}).parse(req.body);
+    return setSourcePurpose(db,itemId(req.params),broadIntake,expected);
+  });
   app.post("/api/sources/:id", async (req) => {
     const id = itemId(req.params);
-    const { action, intervalHours, authorized } = z
+    const { action, intervalHours, authorized, directionGuard } = z
       .strictObject({
         action: z.enum(["pause", "sync", "configure", "archive", "restore", "reset"]),
         intervalHours: sourceSchema.shape.intervalHours.optional(),
         authorized: z.boolean().optional(),
+        directionGuard:directionGuardSchema.optional(),
       })
       .parse(req.body);
+    if(directionGuard){if(action!=="sync")throw new Problem("方向草稿仅限显式采集");await currentDirectionDraft(db,directionGuard);}
     if (action === "sync" && !config.workerOk()) throw new Problem("采集进程离线，重启后再试", 503);
     await setSource(db, id, action, intervalHours, authorized);
     return { ok: true };

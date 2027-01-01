@@ -88,7 +88,27 @@ export interface Assessment {
   missing: string[];
   trend: { d7: number; d30: number; d90: number };
 }
+export type OpportunityEventKind = "demand" | "intent" | "spend" | "pilot" | "counter" | "due";
+export type OpportunityEvent = {
+  key: string; kind: OpportunityEventKind; evidenceId: number | null;
+  recordedAt: string | null; dueOn: string | null; acknowledgedAt: string | null; pending: boolean;
+};
+export type DemandWindow = {
+  start: string; end: string; originalRows: number; originalBackfill: number; reviewed: number; confirmedPain: number;
+  authors: number; threads: number; unknownAuthors: number;
+  firstCollected: number; fresh: number; backfill: number; unknownOriginalTime: number;
+  onlineSources: number; coveredSources: number; completeSourceDays: number; loggedComplete: number;
+  loggedIncomplete: number; legacyComplete: number;
+};
+export type DemandComparison = {
+  days: 7 | 30; current: DemandWindow; previous: DemandWindow; comparable: boolean;
+  change: number | null; reason: string;
+};
+export type OpportunityProgress = {
+  unknownPublished: number; today: DemandWindow; comparisons: DemandComparison[]; events: OpportunityEvent[];
+};
 export interface Card extends Opportunity {
+  progress?: OpportunityProgress;
   assessment: Assessment;
   evidenceIds: number[];
   recommended: boolean;
@@ -151,6 +171,8 @@ export interface Source {
   checkpoint: boolean;
   allowPublicDns?: boolean;
   supplyOnly?: boolean;
+  broadIntake?: boolean;
+  marketContext?: boolean;
   archived?: boolean;
   quarantined?: boolean;
   needsApproval?: boolean;
@@ -199,7 +221,67 @@ export interface DailyReview {
   action: "verify" | "observe" | "pause";
   version: number;
 }
+export type QualityEvidence = {
+  observed: number;
+  firstCollected: number;
+  fresh: number;
+  historical: number;
+  firstTimeUnknown: number;
+  overlap: number;
+  unknownFirstSource: number;
+  undatedAssociations: number;
+  reviewed: number;
+  pain: number;
+  authors: number;
+  threads: number;
+  secondCase: number;
+  intent: number;
+  priorSpend: number;
+  pilotPaid: number;
+  counter: number;
+  reviewRate: number | null;
+  painRate: number | null;
+};
+export type QualitySource = {
+  sourceId: number;
+  trackedFrom: string | null;
+  fullWindowTracked: boolean;
+  recordedDays: number;
+  loggedRuns: number;
+  finishedRuns: number;
+  complete: number;
+  partial: number;
+  error: number;
+  blocked: number;
+  limited: number;
+  interrupted: number;
+  running: number;
+  legacyComplete: number;
+  completeRate: number | null;
+  requestReservations: number;
+  notSent: number;
+  uncertainRequests: number;
+  evidence: QualityEvidence | null;
+  suggestion: string;
+};
+export type QualityPeriod = {
+  days: 7 | 30;
+  start: string;
+  end: string;
+  sources: QualitySource[];
+  uniqueEvidence: number;
+  uniqueFirstCollected: number;
+};
+export type SourceQuality = { periods: QualityPeriod[] };
 export interface Dashboard {
+  isolatedOffline?:boolean;
+  workspaceVersion?: string;
+  evidenceVersion?: string;
+  poolOnly?: boolean;
+  poolCount?: number;
+  poolGroups?: { label:string; count:number }[];
+  poolCards?: Pick<Card,"id"|"title"|"evidenceIds">[];
+  sourceQuality?: SourceQuality;
   business?: import("./product.ts").Business;
   reviews?: DailyReview[];
   cards: Card[];
